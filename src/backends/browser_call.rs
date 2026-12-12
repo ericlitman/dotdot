@@ -140,7 +140,7 @@ impl BrowserCallBackend {
             .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT send button".into()))?;
         info!(
             chars = text.len(),
-            "Submitted proactive prompt to ChatGPT Dot"
+            "Submitted opening message to ChatGPT Dot"
         );
         Ok(())
     }

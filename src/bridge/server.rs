@@ -21,7 +21,7 @@ use crate::backends::{BackendError, BackendEvent, BoxFuture, VoiceBackend};
 use crate::config::{AppConfig, BackendKind, BridgeConfig};
 use crate::protocol::{
     AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, DEFAULT_SAMPLE_RATE, PROTOCOL_VERSION,
-    SessionState, TriggerAction, compute_pcm16_rms,
+    SessionState, TriggerAction, TriggerSource, compute_pcm16_rms,
 };
 
 const DOWNLINK_RMS_THRESHOLD: f64 = 150.0;
@@ -73,6 +73,13 @@ impl ProactiveCallError {
             Self::UnsupportedPrompt => "unsupported_prompt",
             Self::Backend(err) => backend_error_code(err),
         }
+    }
+}
+
+fn trigger_source_label(source: TriggerSource) -> &'static str {
+    match source {
+        TriggerSource::Button => "button",
+        TriggerSource::WakeWord => "wakeword",
     }
 }
 
@@ -399,13 +406,14 @@ impl Bridge {
         &self,
         device_id: &str,
         conn_id: u64,
-        source_label: &str,
+        source: TriggerSource,
         keyword: Option<&str>,
     ) {
         let _guard = self.call_mutex.lock().await;
         if self.sender(device_id, conn_id).is_none() {
             return;
         }
+        let source_label = trigger_source_label(source);
         let owner = self.call.lock().unwrap().as_ref().map(|c| c.conn_id);
         match owner {
             Some(owner) if owner == conn_id => {
@@ -440,14 +448,13 @@ impl Bridge {
             CallOrigin::Local,
             Instant::now(),
         ));
+        let backend = &self.backends[&kind];
+        let start = match source {
+            TriggerSource::Button => backend.start_call(),
+            TriggerSource::WakeWord => backend.start_wake_word_call(),
+        };
         if self
-            .connect_backend(
-                call_id,
-                device_id,
-                conn_id,
-                kind,
-                self.backends[&kind].start_call(),
-            )
+            .connect_backend(call_id, device_id, conn_id, kind, start)
             .await
             .is_ok()
         {
@@ -713,12 +720,13 @@ impl Bridge {
         device_id: &str,
         conn_id: u64,
         action: TriggerAction,
-        source_label: &str,
+        source: TriggerSource,
         keyword: Option<&str>,
     ) {
+        let source_label = trigger_source_label(source);
         match action {
             TriggerAction::Start => {
-                self.start_local_call(device_id, conn_id, source_label, keyword)
+                self.start_local_call(device_id, conn_id, source, keyword)
                     .await;
             }
             TriggerAction::Stop => {
@@ -734,7 +742,7 @@ impl Bridge {
                     })
                     .await;
                 if !stopped {
-                    self.start_local_call(device_id, conn_id, source_label, keyword)
+                    self.start_local_call(device_id, conn_id, source, keyword)
                         .await;
                 }
             }
@@ -980,7 +988,6 @@ impl Bridge {
                             debug!(conn_id, "Ignoring trigger before Hello");
                             continue;
                         };
-                        let source_label = format!("{source:?}").to_ascii_lowercase();
                         let bridge = Arc::clone(&self);
                         tokio::spawn(async move {
                             bridge
@@ -988,7 +995,7 @@ impl Bridge {
                                     &trigger_device_id,
                                     conn_id,
                                     action,
-                                    &source_label,
+                                    source,
                                     keyword.as_deref(),
                                 )
                                 .await;
@@ -1248,7 +1255,6 @@ mod tests {
     use tokio_tungstenite::{MaybeTlsStream, connect_async};
 
     use crate::bridge::http::MAX_HTTP_BODY_BYTES;
-    use crate::protocol::TriggerSource;
     use serde_json::json;
 
     const TOKEN: &str = "test-secret-token-12345";

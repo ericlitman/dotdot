@@ -175,6 +175,12 @@ impl VoiceBackend for ChatGptDotBackend {
         self.inner.start_call()
     }
 
+    fn start_wake_word_call(&self) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.inner.start_proactive_call(Some(
+            "Greet me briefly for this time of day, then wait for my question.".into(),
+        ))
+    }
+
     fn start_proactive_call(
         &self,
         prompt: Option<String>,

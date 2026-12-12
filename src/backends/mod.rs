@@ -52,6 +52,9 @@ pub trait VoiceBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>>;
+    fn start_wake_word_call(&self) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.start_call()
+    }
     fn start_proactive_call(
         &self,
         _prompt: Option<String>,

@@ -197,6 +197,8 @@ wake_word_phrase = "hey dot, hey muse"
 wake_word_threads = 1
 ```
 
+When a wake word starts a ChatGPT Dot call, the bridge sends one visible message in the chat before starting voice. It includes the browser’s local time when available and asks for a brief greeting. The Action button starts voice without sending a message.
+
 No audio leaves the Echo Dot while listening for wake words. See **[docs/WAKEWORD.md](docs/WAKEWORD.md)** for full `sherpa-onnx` installation instructions and **[docs/MUSE.md](docs/MUSE.md)** for Meta Muse pairing.
 
 ---
