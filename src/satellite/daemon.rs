@@ -416,13 +416,11 @@ impl SatelliteDaemon {
                                 }
                                 Ok(ControlMessage::ProactiveStart { call_id }) => {
                                     let in_call = session_state.is_active() || local_call_started_at.is_some();
-                                    let ack = match accept_proactive_start(&self.config, in_call, ring, earcon, is_muted, frame_bytes, hangup_tap(mute_rx)).await {
-                                        Ok(capture) => {
+                                    let ack = match accept_proactive_start(&self.config, in_call, ring, earcon, is_muted).await {
+                                        Ok(()) => {
                                             is_call_active.store(true, Ordering::Release);
-                                            session_state = SessionState::Connecting;
                                             info!(call_id, "Accepted server-initiated call");
                                             local_call_started_at = Some(Instant::now());
-                                            uplink = Some(capture);
                                             ControlMessage::ProactiveAck { call_id, accepted: true, reason: None }
                                         }
                                         Err(reason) => {
@@ -486,9 +484,7 @@ async fn accept_proactive_start(
     ring: &RingController,
     earcon: &EarconPlayer,
     is_muted: &Arc<AtomicBool>,
-    frame_bytes: usize,
-    hangup: Option<HangupTap>,
-) -> Result<UplinkCapture, &'static str> {
+) -> Result<(), &'static str> {
     let sat = &config.satellite;
     if !sat.allow_server_initiated_calls {
         return Err("opted_out");
@@ -524,12 +520,7 @@ async fn accept_proactive_start(
     if let Err(err) = ring.set_state(SessionState::Connecting) {
         warn!(%err, "Failed to show proactive call on LED ring");
     }
-    Ok(spawn_uplink_capture(
-        sat.call_mic_sock.clone(),
-        frame_bytes,
-        is_muted.clone(),
-        hangup,
-    ))
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -811,10 +802,7 @@ mod tests {
         }
     }
 
-    async fn answer(
-        fixture: &ProactiveFixture,
-        playback_exit: u8,
-    ) -> Result<UplinkCapture, &'static str> {
+    async fn answer(fixture: &ProactiveFixture, playback_exit: u8) -> Result<(), &'static str> {
         use std::os::unix::fs::PermissionsExt;
 
         let player = fixture.dir.path().join("biscuit-earcon");
@@ -825,16 +813,7 @@ mod tests {
         std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
         let earcon = EarconPlayer::new("", true).with_binary(player);
         let is_muted = Arc::new(AtomicBool::new(false));
-        accept_proactive_start(
-            &fixture.config,
-            false,
-            &fixture.ring,
-            &earcon,
-            &is_muted,
-            DEFAULT_FRAME_BYTES,
-            None,
-        )
-        .await
+        accept_proactive_start(&fixture.config, false, &fixture.ring, &earcon, &is_muted).await
     }
 
     async fn mic_opened(fixture: &ProactiveFixture) -> bool {
@@ -865,12 +844,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opted_in_unmuted_satellite_chimes_then_opens_mic() {
+    async fn opted_in_unmuted_satellite_chimes_then_opens_mic_when_bridge_connects() {
         let fixture = proactive_fixture(true, false);
-        let capture = answer(&fixture, 0)
+        answer(&fixture, 0)
             .await
             .expect("opted-in unmuted satellite accepts");
+        assert!(!mic_opened(&fixture).await);
+
+        let mut accepted_at = Some(Instant::now());
+        let mut uplink = None;
+        let (playback_tx, _playback_rx) = mpsc::channel(1);
+        update_session_state(
+            &mut SessionState::Idle,
+            SessionState::Connecting,
+            None,
+            &mut None,
+            &mut accepted_at,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
+            &fixture.ring,
+            &playback_tx,
+            &mut uplink,
+            &fixture.config.satellite.call_mic_sock,
+            DEFAULT_FRAME_BYTES,
+            None,
+        );
         assert!(mic_opened(&fixture).await);
-        drop(capture);
     }
 }

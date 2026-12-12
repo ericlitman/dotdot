@@ -679,6 +679,8 @@ mod tests {
         assert!(!rendered.contains("[bridge]"));
         assert!(!rendered.contains("[backends"));
         assert!(!rendered.contains("[deploy]"));
+        assert!(!rendered.contains("allow_server_initiated_calls"));
+        assert!(!rendered.contains("proactive_earcon"));
 
         // Must parse back cleanly as a valid AppConfig.
         let parsed: AppConfig = toml::from_str(&rendered).unwrap();

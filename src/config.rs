@@ -81,6 +81,13 @@ impl BackendKind {
         }
     }
 
+    pub(crate) fn accepts_barge_in(self) -> bool {
+        match self {
+            Self::ChatgptDotCall | Self::MuseGadgetCall => true,
+            Self::ModularPipeline => false,
+        }
+    }
+
     pub(crate) fn supports_opening_prompt(self) -> bool {
         match self {
             Self::ChatgptDotCall | Self::ModularPipeline => true,
@@ -419,8 +426,16 @@ pub struct SatelliteConfig {
     pub wake_word_score: f32,
     pub wake_word_threads: i32,
     pub play_earcons: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_server_initiated_calls: bool,
+    #[serde(skip_serializing_if = "is_default_proactive_earcon")]
     pub proactive_earcon: String,
+}
+
+const DEFAULT_PROACTIVE_EARCON: &str = "setup_mode";
+
+fn is_default_proactive_earcon(earcon: &str) -> bool {
+    earcon == DEFAULT_PROACTIVE_EARCON
 }
 
 impl Default for SatelliteConfig {
@@ -447,7 +462,7 @@ impl Default for SatelliteConfig {
             wake_word_threads: 1,
             play_earcons: true,
             allow_server_initiated_calls: false,
-            proactive_earcon: "setup_mode".to_string(),
+            proactive_earcon: DEFAULT_PROACTIVE_EARCON.to_string(),
         }
     }
 }

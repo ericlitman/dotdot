@@ -201,7 +201,9 @@ impl ActiveCall {
     }
 
     fn on_owner_audio(&mut self, now: Instant, active_samples: usize, cfg: &BridgeConfig) {
-        if active_samples == 0 {
+        if active_samples == 0
+            || (self.phase == CallPhase::SpeakingOpening && !self.backend.accepts_barge_in())
+        {
             self.mic_activity_samples = 0;
             return;
         }
@@ -469,7 +471,7 @@ impl Bridge {
         conn_id: u64,
         kind: BackendKind,
         start: BoxFuture<'_, Result<(), BackendError>>,
-    ) -> Result<(), BackendError> {
+    ) -> Result<(), ProactiveCallError> {
         let muted = self
             .devices
             .lock()
@@ -479,14 +481,17 @@ impl Bridge {
         if let Err(err) = self.backends[&kind].set_muted(muted).await {
             warn!(%err, "Failed to sync mute state for new call");
         }
-        self.send_control(
+        if !self.send_control(
             device_id,
             conn_id,
             ControlMessage::State {
                 state: SessionState::Connecting,
                 reason: None,
             },
-        );
+        ) {
+            self.clear_call(call_id);
+            return Err(ProactiveCallError::DeviceOffline(device_id.to_string()));
+        }
 
         match start.await {
             Ok(()) => {
@@ -526,7 +531,7 @@ impl Bridge {
                         reason: Some("start_failed".to_string()),
                     },
                 );
-                Err(err)
+                Err(err.into())
             }
         }
     }
@@ -954,6 +959,17 @@ impl Bridge {
                             "Satellite Hello received"
                         );
                         muted = hello_muted;
+                        let welcome = ControlMessage::Welcome {
+                            protocol_version: PROTOCOL_VERSION,
+                            backend: self.backends[&self.config.bridge.backend]
+                                .name()
+                                .to_string(),
+                            session_state: SessionState::Idle,
+                            audio_format: self.audio_format(),
+                        };
+                        if let Ok(json) = welcome.to_json() {
+                            let _ = out_tx.send(Message::Text(json.into())).await;
+                        }
                         self.register(
                             &hello_device_id,
                             ConnectedDevice {
@@ -967,17 +983,6 @@ impl Bridge {
                         )
                         .await;
                         device_id = Some(hello_device_id);
-                        let welcome = ControlMessage::Welcome {
-                            protocol_version: PROTOCOL_VERSION,
-                            backend: self.backends[&self.config.bridge.backend]
-                                .name()
-                                .to_string(),
-                            session_state: SessionState::Idle,
-                            audio_format: self.audio_format(),
-                        };
-                        if let Ok(json) = welcome.to_json() {
-                            let _ = out_tx.send(Message::Text(json.into())).await;
-                        }
                     }
                     Ok(ControlMessage::Trigger {
                         action,

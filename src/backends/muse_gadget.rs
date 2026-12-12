@@ -1347,6 +1347,7 @@ impl VoiceBackend for MuseGadgetBackend {
                     .await;
             }
 
+            let mut inner = self.inner.lock().await;
             let task = tokio::spawn(async move {
                 let mut uplink_16k_buf = Vec::<u8>::with_capacity(UPLINK_16K_FRAME_SAMPLES * 4);
                 let mut downlink_16k_buf = Vec::<u8>::with_capacity(DOWNLINK_16K_CHUNK_BYTES * 8);
@@ -1608,10 +1609,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
 
                 call_active_flag.store(false, Ordering::Release);
-                {
-                    let mut inner = inner_ref.lock().await;
-                    inner.active.take();
-                }
+                let mut inner = inner_ref.lock().await;
                 if let Some(tx) = &events_tx {
                     let _ = tx
                         .send(BackendEvent::State {
@@ -1620,9 +1618,14 @@ impl VoiceBackend for MuseGadgetBackend {
                         })
                         .await;
                 }
+                if inner
+                    .active
+                    .as_ref()
+                    .is_some_and(|call| call.task.id() == tokio::task::id())
+                {
+                    inner.active = None;
+                }
             });
-
-            let mut inner = self.inner.lock().await;
             inner.active = Some(ActiveCall { cmd_tx, task });
             Ok(())
         })

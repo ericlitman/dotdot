@@ -82,6 +82,13 @@ impl BrowserCallBackend {
         if inner.call_active {
             return None;
         }
+        if !inner.browser.as_mut().is_some_and(CdpBrowser::is_alive) {
+            let audio_env = self.pipewire.lock().await.browser_audio_env();
+            if let Err(err) = Self::ensure_browser_ready(&self.spec, &mut inner, audio_env).await {
+                debug!(backend = self.spec.backend_name, %err, "Browser for message watcher is not ready");
+                return None;
+            }
+        }
         let browser = inner.browser.as_mut()?;
         let url = browser.current_url().await.ok()?;
         if !(self.spec.is_on_target_url)(&url, &self.spec.url)
@@ -132,6 +139,29 @@ impl BrowserCallBackend {
             .await
             .map_err(runtime)?
             .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT chat input".into()))?;
+        let input_json = serde_json::to_string(&sels.chat_input)
+            .map_err(|e| BackendError::Runtime(e.to_string()))?;
+        let focused_empty = browser
+            .eval_json(&format!(
+                r#"(() => {{
+                    const el = document.activeElement;
+                    const isComposer = el && {input_json}.some(sel => {{
+                        try {{
+                            return el.matches(sel);
+                        }} catch {{
+                            return false;
+                        }}
+                    }});
+                    return Boolean(isComposer) && ('value' in el ? el.value : el.textContent).trim() === '';
+                }})()"#
+            ))
+            .await
+            .map_err(runtime)?;
+        if focused_empty != serde_json::Value::Bool(true) {
+            return Err(BackendError::Runtime(
+                "ChatGPT composer is not focused or already holds a draft; opening not sent".into(),
+            ));
+        }
         browser.insert_text(&prompt).await.map_err(runtime)?;
         browser
             .wait_and_click_first(&sels.chat_send, Duration::from_secs(5))
@@ -294,8 +324,15 @@ impl VoiceBackend for BrowserCallBackend {
                     .await
                     .map_err(|e| BackendError::Runtime(e.to_string()))?
                     .is_some();
+                let prompt = prompt.as_deref().map(str::trim).filter(|t| !t.is_empty());
+                if already_active && prompt.is_some() {
+                    return Err(BackendError::Runtime(format!(
+                        "{} is already in a voice call; opening not sent",
+                        self.spec.display_name
+                    )));
+                }
                 if !already_active {
-                    if let Some(text) = prompt.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    if let Some(text) = prompt {
                         self.submit_prompt(browser, text).await?;
                     }
                     let matched = browser
@@ -352,6 +389,18 @@ impl VoiceBackend for BrowserCallBackend {
                     .map_err(|e| BackendError::Runtime(e.to_string()))?
             };
 
+            inner.call_active = true;
+            self.call_active_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+            if let Some(tx) = &inner.events {
+                let _ = tx
+                    .send(BackendEvent::State {
+                        state: SessionState::Listening,
+                        reason: None,
+                    })
+                    .await;
+            }
+
             let events_tx = inner.events.clone();
             let rms_thresh = self.spec.speaking_rms_threshold;
             let hold = Duration::from_millis(self.spec.speaking_hold_ms);
@@ -402,18 +451,6 @@ impl VoiceBackend for BrowserCallBackend {
                 }
             }));
 
-            inner.call_active = true;
-            self.call_active_flag
-                .store(true, std::sync::atomic::Ordering::Release);
-            if let Some(tx) = &inner.events {
-                let _ = tx
-                    .send(BackendEvent::State {
-                        state: SessionState::Listening,
-                        reason: None,
-                    })
-                    .await;
-            }
-
             // Watch active_call DOM selectors so remote hang-ups (e.g. "you can hang up")
             // immediately stop streams and turn off the Echo Dot LED ring.
             if let Some(prev) = inner.monitor_task.take() {
@@ -424,6 +461,9 @@ impl VoiceBackend for BrowserCallBackend {
             let monitor_flag = Arc::clone(&self.call_active_flag);
             let active_sels = self.spec.selectors.active_call.clone();
             let idle_sels = self.spec.selectors.call_button.clone();
+            let target_url = self.spec.url.clone();
+            let is_auth_redirect = self.spec.is_auth_redirect;
+            let is_on_target_url = self.spec.is_on_target_url;
             let backend_name = self.spec.backend_name;
             let display_name = self.spec.display_name;
             inner.monitor_task = Some(tokio::spawn(async move {
@@ -444,12 +484,17 @@ impl VoiceBackend for BrowserCallBackend {
                     if let Some(browser) = inner.browser.as_mut()
                         && browser.is_alive()
                     {
+                        let left_page = matches!(
+                            browser.current_url().await,
+                            Ok(url) if is_auth_redirect(&url) || !is_on_target_url(&url, &target_url)
+                        );
                         let idle =
                             matches!(browser.find_visible_selector(&active_sels).await, Ok(None))
-                                && matches!(
-                                    browser.find_visible_selector(&idle_sels).await,
-                                    Ok(Some(_))
-                                );
+                                && (left_page
+                                    || matches!(
+                                        browser.find_visible_selector(&idle_sels).await,
+                                        Ok(Some(_))
+                                    ));
                         if !idle || !saw_idle {
                             saw_idle = idle;
                             continue;
