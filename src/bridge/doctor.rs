@@ -196,7 +196,7 @@ pub async fn run_doctor(
         );
     }
 
-    let active = config.bridge.active_backends();
+    let active = config.active_backends();
     let uses_dot = active.contains(&BackendKind::ChatgptDotCall);
     let needs_browser_audio = uses_dot;
 

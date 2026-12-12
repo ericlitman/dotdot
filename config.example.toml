@@ -38,6 +38,9 @@ headless = true
 executable_path = ""
 speaking_rms_threshold = 300.0
 speaking_hold_ms = 350
+# Start a call when the Dot posts a chat message tagged `[voice:<device_id>]` (see docs/PROACTIVE-MESSAGES.md)
+watch_proactive_messages = false
+proactive_tag_prefix = "voice"
 
 [backends.chatgpt_dot_call.selectors]
 call_button = [
@@ -72,6 +75,17 @@ chat_send = [
   'button[data-testid="send-button"]',
   '#composer-submit-button',
   'button[aria-label*="Send" i]',
+]
+# Assistant chat turns read by the proactive message watcher
+assistant_message = [
+  '.message-row[data-dot-message="true"] .message-text',
+  '[data-message-author-role="assistant"]',
+  'article[data-turn="assistant"]',
+]
+assistant_message_streaming = [
+  '[data-is-streaming="true"]',
+  '.result-streaming',
+  '[aria-busy="true"]',
 ]
 
 [backends.muse_gadget_call]

@@ -1,14 +1,18 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tracing::debug;
 use url::Url;
 
 pub use crate::backends::browser_call::SelectorProbeReport;
 use crate::backends::browser_call::{
     BrowserCallBackend, BrowserCallSpec, probe_browser_selectors, run_browser_interactive_login,
 };
+use crate::backends::proactive_watcher::{MessageWatcherCursor, PageSnapshot};
 use crate::backends::{BackendError, BackendEvent, BoxFuture, VoiceBackend};
-use crate::config::{AppConfig, BackendKind};
+use crate::config::{AppConfig, BackendKind, ChatGptDotCallConfig};
 
 pub const AUTH_EXPIRED_MESSAGE: &str = "ChatGPT session expired; run `dotdot login`";
 
@@ -73,14 +77,51 @@ pub fn chatgpt_dot_spec(config: &AppConfig) -> BrowserCallSpec {
     }
 }
 
+fn assistant_turns_script(selectors: &[String], streaming_selectors: &[String]) -> String {
+    let sel_json = serde_json::to_string(selectors).expect("selectors serialize");
+    let busy_json = serde_json::to_string(streaming_selectors).expect("selectors serialize");
+    format!(
+        r#"(() => {{
+            const streamingSelectors = {busy_json};
+            let messages = [];
+            for (const selector of {sel_json}) {{
+                try {{
+                    messages = Array.from(document.querySelectorAll(selector));
+                }} catch {{
+                    continue;
+                }}
+                if (messages.length) break;
+            }}
+            let hash = 0;
+            const turns = messages.map((element, index) => {{
+                const text = element.innerText.trim();
+                for (const char of text) hash = (hash * 31 + char.charCodeAt(0)) | 0;
+                const id = element.closest('[data-message-id]')?.getAttribute('data-message-id')
+                    || element.id || `dom:${{index}}:${{hash}}`;
+                const streaming = streamingSelectors.some(selector => {{
+                    try {{
+                        return Boolean(element.closest(selector) || element.querySelector(selector));
+                    }} catch {{
+                        return false;
+                    }}
+                }});
+                return {{ id: performance.timeOrigin + ':' + id, text, streaming }};
+            }});
+            return {{ page_url: location.href, turns }};
+        }})()"#
+    )
+}
+
 pub struct ChatGptDotBackend {
-    inner: BrowserCallBackend,
+    inner: Arc<BrowserCallBackend>,
+    config: ChatGptDotCallConfig,
 }
 
 impl ChatGptDotBackend {
     pub fn new(config: AppConfig) -> Self {
         Self {
-            inner: BrowserCallBackend::new(chatgpt_dot_spec(&config)),
+            inner: Arc::new(BrowserCallBackend::new(chatgpt_dot_spec(&config))),
+            config: config.backends.chatgpt_dot_call,
         }
     }
 }
@@ -91,7 +132,43 @@ impl VoiceBackend for ChatGptDotBackend {
     }
 
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>> {
-        self.inner.start(events)
+        Box::pin(async move {
+            self.inner.start(events.clone()).await?;
+            let cfg = &self.config;
+            if cfg.watch_proactive_messages {
+                let browser = Arc::clone(&self.inner);
+                let script = assistant_turns_script(
+                    &cfg.selectors.assistant_message,
+                    &cfg.selectors.assistant_message_streaming,
+                );
+                let mut cursor = MessageWatcherCursor::new(&cfg.proactive_tag_prefix);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = events.closed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        }
+                        let snapshot = browser
+                            .eval_idle_page(&script)
+                            .await
+                            .and_then(|v| serde_json::from_value::<PageSnapshot>(v).ok());
+                        let Some(snapshot) = snapshot else {
+                            cursor.reset();
+                            continue;
+                        };
+                        for tag in cursor.new_completed_tags(&snapshot) {
+                            if let Err(err) = events.try_send(BackendEvent::ProactiveCall {
+                                device_id: tag.device_id,
+                                prompt: tag.prompt,
+                            }) {
+                                debug!(%err, "Dropping proactive message");
+                            }
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
     }
 
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>> {

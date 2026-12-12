@@ -77,6 +77,25 @@ impl BrowserCallBackend {
         }
     }
 
+    pub(super) async fn eval_idle_page(&self, script: &str) -> Option<serde_json::Value> {
+        let mut inner = self.inner.lock().await;
+        if inner.call_active {
+            return None;
+        }
+        let browser = inner.browser.as_mut()?;
+        let url = browser.current_url().await.ok()?;
+        if !(self.spec.is_on_target_url)(&url, &self.spec.url)
+            || browser
+                .find_visible_selector(&self.spec.selectors.active_call)
+                .await
+                .ok()?
+                .is_some()
+        {
+            return None;
+        }
+        browser.eval_json(script).await.ok()
+    }
+
     pub(super) async fn submit_prompt(&self, text: &str) -> Result<(), BackendError> {
         let sels = &self.spec.selectors;
         let mut inner = self.inner.lock().await;

@@ -228,6 +228,8 @@ pub struct ChatGptDotSelectors {
     pub active_call: Vec<String>,
     pub chat_input: Vec<String>,
     pub chat_send: Vec<String>,
+    pub assistant_message: Vec<String>,
+    pub assistant_message_streaming: Vec<String>,
 }
 
 impl Default for ChatGptDotSelectors {
@@ -266,6 +268,16 @@ impl Default for ChatGptDotSelectors {
                 "#composer-submit-button".to_string(),
                 r#"button[aria-label*="Send" i]"#.to_string(),
             ],
+            assistant_message: vec![
+                r#".message-row[data-dot-message="true"] .message-text"#.to_string(),
+                r#"[data-message-author-role="assistant"]"#.to_string(),
+                r#"article[data-turn="assistant"]"#.to_string(),
+            ],
+            assistant_message_streaming: vec![
+                r#"[data-is-streaming="true"]"#.to_string(),
+                ".result-streaming".to_string(),
+                r#"[aria-busy="true"]"#.to_string(),
+            ],
         }
     }
 }
@@ -279,6 +291,8 @@ pub struct ChatGptDotCallConfig {
     pub executable_path: String,
     pub speaking_rms_threshold: f64,
     pub speaking_hold_ms: u64,
+    pub watch_proactive_messages: bool,
+    pub proactive_tag_prefix: String,
     pub selectors: ChatGptDotSelectors,
 }
 
@@ -291,6 +305,8 @@ impl Default for ChatGptDotCallConfig {
             executable_path: String::new(),
             speaking_rms_threshold: 300.0,
             speaking_hold_ms: 350,
+            watch_proactive_messages: false,
+            proactive_tag_prefix: "voice".to_string(),
             selectors: ChatGptDotSelectors::default(),
         }
     }
@@ -465,6 +481,16 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn active_backends(&self) -> Vec<BackendKind> {
+        let mut kinds = self.bridge.active_backends();
+        if self.backends.chatgpt_dot_call.watch_proactive_messages
+            && !kinds.contains(&BackendKind::ChatgptDotCall)
+        {
+            kinds.push(BackendKind::ChatgptDotCall);
+        }
+        kinds
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -517,6 +543,17 @@ impl AppConfig {
             &["http", "https"],
             "backends.chatgpt_dot_call.url",
         )?;
+        let dot = &self.backends.chatgpt_dot_call;
+        if dot.proactive_tag_prefix.is_empty()
+            || dot
+                .proactive_tag_prefix
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | ':'))
+        {
+            return Err(ConfigError::Validation(
+                "backends.chatgpt_dot_call.proactive_tag_prefix must be non-empty and must not contain whitespace, `[`, `]` or `:`".into(),
+            ));
+        }
         validate_url(
             &self.satellite.bridge_url,
             &["ws", "wss"],
@@ -695,6 +732,26 @@ mod tests {
         assert_eq!(cfg.bridge.proactive_reply_timeout_sec, 15);
         assert!(!cfg.satellite.allow_server_initiated_calls);
         assert_eq!(cfg.satellite.proactive_earcon, "setup_mode");
+        assert!(!cfg.backends.chatgpt_dot_call.watch_proactive_messages);
+        assert_eq!(cfg.backends.chatgpt_dot_call.proactive_tag_prefix, "voice");
+    }
+
+    #[test]
+    fn validates_proactive_tag_prefix() {
+        for (prefix, valid) in [
+            ("voice", true),
+            ("dot_voice-2", true),
+            ("dot.voice", true),
+            ("", false),
+            (" voice", false),
+            ("voice:x", false),
+            ("vo[ce", false),
+            ("vo]ce", false),
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.backends.chatgpt_dot_call.proactive_tag_prefix = prefix.to_string();
+            assert_eq!(cfg.validate().is_ok(), valid, "{prefix:?}");
+        }
     }
 
     #[test]

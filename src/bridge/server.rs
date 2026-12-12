@@ -250,7 +250,7 @@ pub(crate) struct Bridge {
     token: String,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     events: HashMap<BackendKind, mpsc::Sender<BackendEvent>>,
-    call_mutex: Mutex<()>,
+    call_mutex: Arc<Mutex<()>>,
     call: StdMutex<Option<ActiveCall>>,
     devices: StdMutex<BTreeMap<String, ConnectedDevice>>,
     fenced: watch::Sender<u64>,
@@ -297,7 +297,16 @@ impl Bridge {
         prompt: Option<String>,
     ) -> Result<u64, ProactiveCallError> {
         let _guard = self.call_mutex.lock().await;
-        let kind = self.config.bridge.backend;
+        self.start_proactive_call_on(self.config.bridge.backend, device_id, prompt)
+            .await
+    }
+
+    async fn start_proactive_call_on(
+        &self,
+        kind: BackendKind,
+        device_id: &str,
+        prompt: Option<String>,
+    ) -> Result<u64, ProactiveCallError> {
         let (call_id, conn_id, ack) = {
             let mut devices = self.devices.lock().unwrap();
             let device = devices
@@ -733,8 +742,42 @@ impl Bridge {
         }
     }
 
+    fn start_tagged_call(self: &Arc<Self>, kind: BackendKind, device_id: String, prompt: String) {
+        let Ok(guard) = self.call_mutex.clone().try_lock_owned() else {
+            info!(%device_id, "Dropping proactive message while the bridge is busy");
+            return;
+        };
+        if self.call.lock().unwrap().is_some() {
+            info!(%device_id, "Dropping proactive message during a call");
+            return;
+        }
+        let target = if device_id.eq_ignore_ascii_case("all") {
+            let devices = self.devices.lock().unwrap();
+            let Some((id, _)) = devices
+                .iter()
+                .find(|(_, d)| !d.muted && d.allow_server_initiated_calls)
+            else {
+                info!("Dropping proactive message: no eligible device");
+                return;
+            };
+            id.clone()
+        } else {
+            device_id
+        };
+        let bridge = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(err) = bridge
+                .start_proactive_call_on(kind, &target, Some(prompt))
+                .await
+            {
+                warn!(%err, device_id = %target, "Proactive message did not start a call");
+            }
+            drop(guard);
+        });
+    }
+
     async fn route_backend_events(
-        &self,
+        self: Arc<Self>,
         kind: BackendKind,
         mut events: mpsc::Receiver<BackendEvent>,
     ) {
@@ -810,6 +853,9 @@ impl Bridge {
                             ControlMessage::Error { code, message },
                         );
                     }
+                }
+                BackendEvent::ProactiveCall { device_id, prompt } => {
+                    self.start_tagged_call(kind, device_id, prompt);
                 }
             }
         }
@@ -1139,7 +1185,7 @@ impl BridgeServer {
             token: self.token,
             backends: self.backends,
             events,
-            call_mutex: Mutex::new(()),
+            call_mutex: Arc::new(Mutex::new(())),
             call: StdMutex::new(None),
             devices: StdMutex::new(BTreeMap::new()),
             fenced: watch::channel(0).0,
@@ -1218,6 +1264,19 @@ mod tests {
         gate_stop: bool,
         stop_entered: Notify,
         stop_release: Notify,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl FakeBackend {
+        async fn emit_proactive(&self, device_id: &str, prompt: &str) {
+            let tx = self.events.lock().await.clone().unwrap();
+            tx.send(BackendEvent::ProactiveCall {
+                device_id: device_id.to_string(),
+                prompt: prompt.to_string(),
+            })
+            .await
+            .unwrap();
+        }
     }
 
     impl VoiceBackend for FakeBackend {
@@ -1247,6 +1306,16 @@ mod tests {
                         .await;
                 }
                 Ok(())
+            })
+        }
+
+        fn start_proactive_call(
+            &self,
+            prompt: Option<String>,
+        ) -> BoxFuture<'_, Result<(), BackendError>> {
+            Box::pin(async move {
+                self.prompts.lock().await.extend(prompt);
+                self.start_call().await
             })
         }
 
@@ -1689,6 +1758,81 @@ mod tests {
         assert_eq!(bridge.stop_call().await["status"], "stopped");
         expect_state(&mut b, SessionState::Idle).await;
         assert_eq!(bridge.stop_call().await["status"], "idle");
+
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn page_message_calls_named_device_without_interrupting_a_call() {
+        let backend = Arc::new(FakeBackend {
+            gate_stop: true,
+            ..FakeBackend::default()
+        });
+        let bridge = TestBridge::start(Arc::clone(&backend)).await;
+        let mut a = bridge.connect("echo-a", true, false).await;
+        let mut b = bridge.connect("echo-b", true, false).await;
+
+        let trigger = |action| ControlMessage::Trigger {
+            action,
+            source: TriggerSource::Button,
+            keyword: None,
+        };
+        send(&mut a, trigger(TriggerAction::Start)).await;
+        expect_state(&mut a, SessionState::Connecting).await;
+        expect_state(&mut a, SessionState::Listening).await;
+        backend.emit_proactive("echo-b", "Busy").await;
+        backend.emit_proactive("all", "Busy").await;
+        expect_silent(&mut b).await;
+        expect_silent(&mut a).await;
+        assert_eq!(in_call(&bridge.get_devices().await, "echo-a"), Some(true));
+
+        send(&mut a, trigger(TriggerAction::Stop)).await;
+        backend.stop_entered.notified().await;
+        backend.emit_proactive("echo-b", "Busy").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.stop_release.notify_one();
+        expect_downlink(&mut a).await;
+        expect_state(&mut a, SessionState::Idle).await;
+        expect_silent(&mut b).await;
+
+        backend.emit_proactive("echo-b", "Laundry is done").await;
+        answer_proactive_start(&mut b).await;
+        expect_state(&mut b, SessionState::Connecting).await;
+        expect_state(&mut b, SessionState::Listening).await;
+        expect_silent(&mut a).await;
+        assert_eq!(*backend.prompts.lock().await, ["Laundry is done"]);
+
+        backend.stop_release.notify_one();
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn page_message_for_all_calls_first_eligible_device() {
+        let backend = Arc::new(FakeBackend::default());
+        let mut config = AppConfig::default();
+        config.bridge.backend = BackendKind::ModularPipeline;
+        let backends: HashMap<BackendKind, Arc<dyn VoiceBackend>> = HashMap::from([
+            (
+                BackendKind::ModularPipeline,
+                Arc::new(FakeBackend::default()) as Arc<dyn VoiceBackend>,
+            ),
+            (BackendKind::ChatgptDotCall, backend.clone()),
+        ]);
+        let bridge =
+            TestBridge::serve(BridgeServer::new_routed(config, TOKEN.into(), backends)).await;
+        let mut d = bridge.connect("echo-d", true, false).await;
+        let mut a = bridge.connect("echo-a", false, false).await;
+        let mut b = bridge.connect("echo-b", true, true).await;
+        let mut c = bridge.connect("echo-c", true, false).await;
+
+        backend.emit_proactive("ALL", "Dinner is ready").await;
+        answer_proactive_start(&mut c).await;
+        expect_state(&mut c, SessionState::Connecting).await;
+        expect_state(&mut c, SessionState::Listening).await;
+        for ws in [&mut a, &mut b, &mut d] {
+            expect_silent(ws).await;
+        }
+        assert_eq!(*backend.prompts.lock().await, ["Dinner is ready"]);
 
         bridge.shutdown().await;
     }

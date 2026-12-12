@@ -197,7 +197,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Login { config } => {
             let cfg = AppConfig::load(&config)?;
-            let active = cfg.bridge.active_backends();
+            let active = cfg.active_backends();
             if active.contains(&BackendKind::ChatgptDotCall) {
                 run_interactive_login(&cfg).await?;
             } else if active.contains(&BackendKind::MuseGadgetCall) {
