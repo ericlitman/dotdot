@@ -104,12 +104,36 @@ impl BrowserCallBackend {
             .as_mut()
             .ok_or_else(|| BackendError::Runtime("browser is not running".into()))?;
         let runtime = |e: crate::cdp::CdpError| BackendError::Runtime(e.to_string());
+        let local_time = browser
+            .eval_json(
+                r#"(() => {
+                    try {
+                        return new Intl.DateTimeFormat('en-US', {
+                            weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+                            hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'long'
+                        }).format(new Date());
+                    } catch {
+                        return null;
+                    }
+                })()"#,
+            )
+            .await;
+        let prompt = match local_time {
+            Ok(serde_json::Value::String(time))
+                if time.contains(':')
+                    && (time.contains("AM") || time.contains("PM"))
+                    && !time.contains(['\r', '\n', '\u{2028}', '\u{2029}']) =>
+            {
+                format!("(Local time is {time}. Use this context silently unless asked.) {text}")
+            }
+            _ => text.to_owned(),
+        };
         browser
             .wait_and_click_first(&sels.chat_input, Duration::from_secs(5))
             .await
             .map_err(runtime)?
             .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT chat input".into()))?;
-        browser.insert_text(text).await.map_err(runtime)?;
+        browser.insert_text(&prompt).await.map_err(runtime)?;
         browser
             .wait_and_click_first(&sels.chat_send, Duration::from_secs(5))
             .await
