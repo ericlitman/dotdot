@@ -131,6 +131,8 @@ pub struct BridgeConfig {
     pub idle_timeout_sec: u64,
     pub max_call_duration_sec: u64,
     pub proactive_reply_timeout_sec: u64,
+    pub mic_activity_rms_threshold: f64,
+    pub mic_activity_min_ms: u64,
     pub enable_mcp: bool,
 }
 
@@ -145,6 +147,8 @@ impl Default for BridgeConfig {
             idle_timeout_sec: 90,
             max_call_duration_sec: 1800,
             proactive_reply_timeout_sec: 15,
+            mic_activity_rms_threshold: 450.0,
+            mic_activity_min_ms: 120,
             enable_mcp: false,
         }
     }
@@ -522,6 +526,17 @@ impl AppConfig {
                 "bridge.proactive_reply_timeout_sec must be > 0".into(),
             ));
         }
+        let threshold = self.bridge.mic_activity_rms_threshold;
+        if !(threshold > 0.0 && threshold <= 32768.0) {
+            return Err(ConfigError::Validation(
+                "bridge.mic_activity_rms_threshold must be in (0, 32768]".into(),
+            ));
+        }
+        if self.bridge.mic_activity_min_ms == 0 {
+            return Err(ConfigError::Validation(
+                "bridge.mic_activity_min_ms must be > 0".into(),
+            ));
+        }
         if self.pipewire.sample_rate != DEFAULT_SAMPLE_RATE {
             return Err(ConfigError::Validation(format!(
                 "pipewire.sample_rate must be {DEFAULT_SAMPLE_RATE} Hz"
@@ -730,6 +745,8 @@ mod tests {
         assert_eq!(cfg.pipewire.frame_bytes(), 640);
         assert_eq!(cfg.satellite.wake_word_phrase, "hey dot");
         assert_eq!(cfg.bridge.proactive_reply_timeout_sec, 15);
+        assert_eq!(cfg.bridge.mic_activity_rms_threshold, 450.0);
+        assert_eq!(cfg.bridge.mic_activity_min_ms, 120);
         assert!(!cfg.satellite.allow_server_initiated_calls);
         assert_eq!(cfg.satellite.proactive_earcon, "setup_mode");
         assert!(!cfg.backends.chatgpt_dot_call.watch_proactive_messages);
@@ -751,6 +768,24 @@ mod tests {
             let mut cfg = AppConfig::default();
             cfg.backends.chatgpt_dot_call.proactive_tag_prefix = prefix.to_string();
             assert_eq!(cfg.validate().is_ok(), valid, "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn validates_mic_activity() {
+        for (threshold, min_ms, valid) in [
+            (0.0, 120, false),
+            (f64::NAN, 120, false),
+            (f64::INFINITY, 120, false),
+            (32769.0, 120, false),
+            (32768.0, 1, true),
+            (450.0, 0, false),
+            (0.5, u64::MAX, true),
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.bridge.mic_activity_rms_threshold = threshold;
+            cfg.bridge.mic_activity_min_ms = min_ms;
+            assert_eq!(cfg.validate().is_ok(), valid, "{threshold}, {min_ms}");
         }
     }
 

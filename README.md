@@ -213,6 +213,10 @@ The bridge serves a small JSON API on the same port as the satellite WebSocket. 
 
 An Echo Dot answers only if its config sets `allow_server_initiated_calls = true` and hardware mute is off. It chimes before it opens the microphone. After the opening, the device has 15 seconds by default for a spoken reply. A sustained reply switches the call to the normal idle timeout. ChatGPT Dot submits the optional prompt as text. The modular pipeline reads it aloud. Muse accepts calls with an empty or omitted prompt.
 
+By default, the bridge counts a reply after 120 ms of consecutive microphone frames at or above 450 RMS on the 16-bit PCM scale. On local and server-initiated calls, the same rule resets the idle timer. Each additional frame at or above the threshold keeps the call active. A quieter frame or muting the active device restarts the count.
+
+To tune this for your room, set `mic_activity_rms_threshold` (greater than 0 and at most 32768) and `mic_activity_min_ms` (positive whole milliseconds) in `[bridge]`. These settings do not filter audio sent to the backend.
+
 ```sh
 curl -H "Authorization: Bearer $DOTDOT_TOKEN" -d '{"device_id":"echo-dot-1"}' http://127.0.0.1:8765/api/calls
 ```

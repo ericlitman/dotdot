@@ -24,8 +24,7 @@ use crate::protocol::{
     SessionState, TriggerAction, compute_pcm16_rms,
 };
 
-const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
-const MIN_REPLY_SAMPLES: usize = DEFAULT_SAMPLE_RATE as usize * 120 / 1000;
+const DOWNLINK_RMS_THRESHOLD: f64 = 150.0;
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
 const BACKEND_EVENT_CAPACITY: usize = 256;
 
@@ -131,7 +130,7 @@ struct ActiveCall {
     phase: CallPhase,
     started_at: Instant,
     last_activity_at: Instant,
-    reply_samples: usize,
+    mic_activity_samples: u128,
     stop_audio: watch::Sender<()>,
 }
 
@@ -153,7 +152,7 @@ impl ActiveCall {
             phase: CallPhase::Starting,
             started_at: now,
             last_activity_at: now,
-            reply_samples: 0,
+            mic_activity_samples: 0,
             stop_audio: watch::channel(()).0,
         }
     }
@@ -194,22 +193,19 @@ impl ActiveCall {
         };
     }
 
-    fn on_owner_audio(&mut self, now: Instant, speech_samples: usize) {
-        if speech_samples == 0 {
-            self.reply_samples = 0;
+    fn on_owner_audio(&mut self, now: Instant, active_samples: usize, cfg: &BridgeConfig) {
+        if active_samples == 0 {
+            self.mic_activity_samples = 0;
             return;
         }
-        self.last_activity_at = now;
-        if matches!(
-            self.phase,
-            CallPhase::WaitingForSpeechStart { .. }
-                | CallPhase::SpeakingOpening
-                | CallPhase::WaitingForUserReply { .. }
-        ) {
-            self.reply_samples += speech_samples;
-            if self.reply_samples >= MIN_REPLY_SAMPLES {
-                self.phase = CallPhase::Live;
-            }
+        self.mic_activity_samples = self
+            .mic_activity_samples
+            .saturating_add(active_samples as u128);
+        let min_samples =
+            u128::from(cfg.mic_activity_min_ms) * u128::from(DEFAULT_SAMPLE_RATE) / 1000;
+        if self.mic_activity_samples >= min_samples {
+            self.last_activity_at = now;
+            self.phase = CallPhase::Live;
         }
     }
 
@@ -647,13 +643,16 @@ impl Bridge {
             return;
         };
         device.muted = muted;
-        if self
+        if let Some(call) = self
             .call
             .lock()
             .unwrap()
-            .as_ref()
-            .is_some_and(|c| c.conn_id == conn_id)
+            .as_mut()
+            .filter(|c| c.conn_id == conn_id)
         {
+            if muted {
+                call.mic_activity_samples = 0;
+            }
             let bridge = self.clone();
             let id = device_id.to_owned();
             tokio::spawn(async move {
@@ -699,13 +698,13 @@ impl Bridge {
     fn note_uplink(
         &self,
         conn_id: u64,
-        speech_samples: usize,
+        active_samples: usize,
     ) -> Option<(BackendKind, watch::Receiver<()>)> {
         let mut call = self.call.lock().unwrap();
         let active = call.as_mut().filter(|c| {
             c.conn_id == conn_id && !matches!(c.phase, CallPhase::Starting | CallPhase::Stopping)
         })?;
-        active.on_owner_audio(Instant::now(), speech_samples);
+        active.on_owner_audio(Instant::now(), active_samples, &self.config.bridge);
         Some((active.backend, active.stop_audio.subscribe()))
     }
 
@@ -789,7 +788,7 @@ impl Bridge {
                     self.fenced.send_replace(call_id);
                 }
                 BackendEvent::DownlinkPcm(pcm) => {
-                    let loud = compute_pcm16_rms(&pcm) >= ACTIVITY_RMS_THRESHOLD;
+                    let loud = compute_pcm16_rms(&pcm) >= DOWNLINK_RMS_THRESHOLD;
                     let owner = {
                         let mut call = self.call.lock().unwrap();
                         call.as_mut().filter(|c| c.backend == kind).map(|c| {
@@ -1044,13 +1043,14 @@ impl Bridge {
                         if muted {
                             continue;
                         }
-                        let speech_samples =
-                            if compute_pcm16_rms(&frame.pcm) >= ACTIVITY_RMS_THRESHOLD {
-                                frame.pcm.len() / 2
-                            } else {
-                                0
-                            };
-                        if let Some((kind, mut stop)) = self.note_uplink(conn_id, speech_samples) {
+                        let active_samples = if compute_pcm16_rms(&frame.pcm)
+                            >= self.config.bridge.mic_activity_rms_threshold
+                        {
+                            frame.pcm.len() / 2
+                        } else {
+                            0
+                        };
+                        if let Some((kind, mut stop)) = self.note_uplink(conn_id, active_samples) {
                             tokio::select! {
                                 biased;
                                 _ = stop.changed() => {}
@@ -1607,10 +1607,16 @@ mod tests {
         let mut replied = started();
         replied.on_backend_state(SessionState::Speaking, at(2), &cfg);
         replied.on_backend_state(SessionState::Listening, at(5), &cfg);
-        for _ in 0..6 {
-            replied.on_owner_audio(at(10), 320);
-        }
+        replied.on_owner_audio(at(9), 1919, &cfg);
+        assert!(matches!(
+            replied.phase,
+            CallPhase::WaitingForUserReply { .. }
+        ));
+        replied.on_owner_audio(at(9), 1, &cfg);
         assert_eq!(replied.phase, CallPhase::Live);
+        replied.on_owner_audio(at(10), 320, &cfg);
+        replied.on_owner_audio(at(11), 0, &cfg);
+        replied.on_owner_audio(at(12), 1, &cfg);
         assert_eq!(replied.tick(at(10 + cfg.idle_timeout_sec - 1), &cfg), None);
         assert_eq!(
             replied.tick(at(10 + cfg.idle_timeout_sec), &cfg),
@@ -1622,9 +1628,9 @@ mod tests {
         transients.on_backend_state(SessionState::Listening, at(5), &cfg);
         for second in [6, 12, 19] {
             for _ in 0..4 {
-                transients.on_owner_audio(at(second), 320);
+                transients.on_owner_audio(at(second), 320, &cfg);
             }
-            transients.on_owner_audio(at(second), 0);
+            transients.on_owner_audio(at(second), 0, &cfg);
         }
         assert_eq!(transients.tick(at(20), &cfg), Some("proactive_no_reply"));
 

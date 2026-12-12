@@ -13,6 +13,8 @@ idle_timeout_sec = 90
 max_call_duration_sec = 1800
 # Server-initiated calls end if nobody replies within this many seconds of the assistant's opening
 proactive_reply_timeout_sec = 15
+mic_activity_rms_threshold = 450.0
+mic_activity_min_ms = 120
 # Serve an MCP endpoint at /mcp so ChatGPT can list and call Echo Dots (see docs/MCP.md)
 enable_mcp = false
 
