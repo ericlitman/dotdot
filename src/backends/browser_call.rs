@@ -96,13 +96,12 @@ impl BrowserCallBackend {
         browser.eval_json(script).await.ok()
     }
 
-    pub(super) async fn submit_prompt(&self, text: &str) -> Result<(), BackendError> {
+    async fn submit_prompt(
+        &self,
+        browser: &mut CdpBrowser,
+        text: &str,
+    ) -> Result<(), BackendError> {
         let sels = &self.spec.selectors;
-        let mut inner = self.inner.lock().await;
-        let browser = inner
-            .browser
-            .as_mut()
-            .ok_or_else(|| BackendError::Runtime("browser is not running".into()))?;
         let runtime = |e: crate::cdp::CdpError| BackendError::Runtime(e.to_string());
         let local_time = browser
             .eval_json(
@@ -267,6 +266,13 @@ impl VoiceBackend for BrowserCallBackend {
     }
 
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.start_proactive_call(None)
+    }
+
+    fn start_proactive_call(
+        &self,
+        prompt: Option<String>,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             let audio_env = {
                 let pw = self.pipewire.lock().await;
@@ -289,6 +295,9 @@ impl VoiceBackend for BrowserCallBackend {
                     .map_err(|e| BackendError::Runtime(e.to_string()))?
                     .is_some();
                 if !already_active {
+                    if let Some(text) = prompt.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                        self.submit_prompt(browser, text).await?;
+                    }
                     let matched = browser
                         .wait_and_click_first(&sels.call_button, Duration::from_secs(10))
                         .await
