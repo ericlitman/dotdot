@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_SAMPLE_RATE: u32 = 16_000;
 pub const DEFAULT_CHANNELS: u16 = 1;
@@ -144,6 +145,8 @@ pub enum ControlMessage {
         muted: bool,
         #[serde(default)]
         audio_format: AudioFormat,
+        #[serde(default)]
+        allow_server_initiated_calls: bool,
     },
     Welcome {
         protocol_version: u32,
@@ -178,6 +181,15 @@ pub enum ControlMessage {
     Error {
         code: String,
         message: String,
+    },
+    ProactiveStart {
+        call_id: u64,
+    },
+    ProactiveAck {
+        call_id: u64,
+        accepted: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 }
 
@@ -242,6 +254,48 @@ mod tests {
                 source: TriggerSource::Button,
                 keyword: None,
             }
+        );
+    }
+
+    #[test]
+    fn hello_without_opt_in_defaults_to_disallowed() {
+        let raw = r#"{"type":"hello","protocol_version":1,"device_id":"echo","muted":false}"#;
+        match ControlMessage::from_json(raw).unwrap() {
+            ControlMessage::Hello {
+                allow_server_initiated_calls,
+                ..
+            } => assert!(!allow_server_initiated_calls),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roundtrips_proactive_messages() {
+        let start = ControlMessage::ProactiveStart { call_id: 7 };
+        let raw = start.to_json().unwrap();
+        assert_eq!(raw, r#"{"type":"proactive_start","call_id":7}"#);
+        assert_eq!(ControlMessage::from_json(&raw).unwrap(), start);
+
+        let accepted = ControlMessage::ProactiveAck {
+            call_id: 7,
+            accepted: true,
+            reason: None,
+        };
+        let raw = accepted.to_json().unwrap();
+        assert_eq!(
+            raw,
+            r#"{"type":"proactive_ack","call_id":7,"accepted":true}"#
+        );
+        assert_eq!(ControlMessage::from_json(&raw).unwrap(), accepted);
+
+        let rejected = ControlMessage::ProactiveAck {
+            call_id: 7,
+            accepted: false,
+            reason: Some("muted".to_string()),
+        };
+        assert_eq!(
+            ControlMessage::from_json(&rejected.to_json().unwrap()).unwrap(),
+            rejected
         );
     }
 

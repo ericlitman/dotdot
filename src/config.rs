@@ -81,6 +81,13 @@ impl BackendKind {
         }
     }
 
+    pub(crate) fn supports_opening_prompt(self) -> bool {
+        match self {
+            Self::ChatgptDotCall | Self::ModularPipeline => true,
+            Self::MuseGadgetCall => false,
+        }
+    }
+
     pub fn parse_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "chatgpt-dot-call" | "chatgpt_dot_call" | "chatgpt" | "dot" => {
@@ -123,6 +130,10 @@ pub struct BridgeConfig {
     pub routes: HashMap<String, BackendKind>,
     pub idle_timeout_sec: u64,
     pub max_call_duration_sec: u64,
+    pub proactive_reply_timeout_sec: u64,
+    pub mic_activity_rms_threshold: f64,
+    pub mic_activity_min_ms: u64,
+    pub enable_mcp: bool,
 }
 
 impl Default for BridgeConfig {
@@ -135,6 +146,10 @@ impl Default for BridgeConfig {
             routes: HashMap::new(),
             idle_timeout_sec: 90,
             max_call_duration_sec: 1800,
+            proactive_reply_timeout_sec: 15,
+            mic_activity_rms_threshold: 450.0,
+            mic_activity_min_ms: 120,
+            enable_mcp: false,
         }
     }
 }
@@ -215,6 +230,10 @@ pub struct ChatGptDotSelectors {
     pub mute_button: Vec<String>,
     pub unmute_button: Vec<String>,
     pub active_call: Vec<String>,
+    pub chat_input: Vec<String>,
+    pub chat_send: Vec<String>,
+    pub assistant_message: Vec<String>,
+    pub assistant_message_streaming: Vec<String>,
 }
 
 impl Default for ChatGptDotSelectors {
@@ -243,6 +262,26 @@ impl Default for ChatGptDotSelectors {
                 r#"button[aria-label="Hang up"]"#.to_string(),
                 r#"button[aria-label*="End call" i]"#.to_string(),
             ],
+            chat_input: vec![
+                "#prompt-textarea".to_string(),
+                r#"[contenteditable="true"][role="textbox"]"#.to_string(),
+                "textarea".to_string(),
+            ],
+            chat_send: vec![
+                r#"button[data-testid="send-button"]"#.to_string(),
+                "#composer-submit-button".to_string(),
+                r#"button[aria-label*="Send" i]"#.to_string(),
+            ],
+            assistant_message: vec![
+                r#".message-row[data-dot-message="true"] .message-text"#.to_string(),
+                r#"[data-message-author-role="assistant"]"#.to_string(),
+                r#"article[data-turn="assistant"]"#.to_string(),
+            ],
+            assistant_message_streaming: vec![
+                r#"[data-is-streaming="true"]"#.to_string(),
+                ".result-streaming".to_string(),
+                r#"[aria-busy="true"]"#.to_string(),
+            ],
         }
     }
 }
@@ -256,6 +295,8 @@ pub struct ChatGptDotCallConfig {
     pub executable_path: String,
     pub speaking_rms_threshold: f64,
     pub speaking_hold_ms: u64,
+    pub watch_proactive_messages: bool,
+    pub proactive_tag_prefix: String,
     pub selectors: ChatGptDotSelectors,
 }
 
@@ -268,6 +309,8 @@ impl Default for ChatGptDotCallConfig {
             executable_path: String::new(),
             speaking_rms_threshold: 300.0,
             speaking_hold_ms: 350,
+            watch_proactive_messages: false,
+            proactive_tag_prefix: "voice".to_string(),
             selectors: ChatGptDotSelectors::default(),
         }
     }
@@ -376,6 +419,16 @@ pub struct SatelliteConfig {
     pub wake_word_score: f32,
     pub wake_word_threads: i32,
     pub play_earcons: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_server_initiated_calls: bool,
+    #[serde(skip_serializing_if = "is_default_proactive_earcon")]
+    pub proactive_earcon: String,
+}
+
+const DEFAULT_PROACTIVE_EARCON: &str = "setup_mode";
+
+fn is_default_proactive_earcon(earcon: &str) -> bool {
+    earcon == DEFAULT_PROACTIVE_EARCON
 }
 
 impl Default for SatelliteConfig {
@@ -401,6 +454,8 @@ impl Default for SatelliteConfig {
             wake_word_score: 1.5,
             wake_word_threads: 1,
             play_earcons: true,
+            allow_server_initiated_calls: false,
+            proactive_earcon: DEFAULT_PROACTIVE_EARCON.to_string(),
         }
     }
 }
@@ -438,6 +493,16 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn active_backends(&self) -> Vec<BackendKind> {
+        let mut kinds = self.bridge.active_backends();
+        if self.backends.chatgpt_dot_call.watch_proactive_messages
+            && !kinds.contains(&BackendKind::ChatgptDotCall)
+        {
+            kinds.push(BackendKind::ChatgptDotCall);
+        }
+        kinds
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -464,6 +529,22 @@ impl AppConfig {
                 "bridge.max_call_duration_sec must be >= bridge.idle_timeout_sec".into(),
             ));
         }
+        if self.bridge.proactive_reply_timeout_sec == 0 {
+            return Err(ConfigError::Validation(
+                "bridge.proactive_reply_timeout_sec must be > 0".into(),
+            ));
+        }
+        let threshold = self.bridge.mic_activity_rms_threshold;
+        if !(threshold > 0.0 && threshold <= 32768.0) {
+            return Err(ConfigError::Validation(
+                "bridge.mic_activity_rms_threshold must be in (0, 32768]".into(),
+            ));
+        }
+        if self.bridge.mic_activity_min_ms == 0 {
+            return Err(ConfigError::Validation(
+                "bridge.mic_activity_min_ms must be > 0".into(),
+            ));
+        }
         if self.pipewire.sample_rate != DEFAULT_SAMPLE_RATE {
             return Err(ConfigError::Validation(format!(
                 "pipewire.sample_rate must be {DEFAULT_SAMPLE_RATE} Hz"
@@ -485,6 +566,17 @@ impl AppConfig {
             &["http", "https"],
             "backends.chatgpt_dot_call.url",
         )?;
+        let dot = &self.backends.chatgpt_dot_call;
+        if dot.proactive_tag_prefix.is_empty()
+            || dot
+                .proactive_tag_prefix
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | ':'))
+        {
+            return Err(ConfigError::Validation(
+                "backends.chatgpt_dot_call.proactive_tag_prefix must be non-empty and must not contain whitespace, `[`, `]` or `:`".into(),
+            ));
+        }
         validate_url(
             &self.satellite.bridge_url,
             &["ws", "wss"],
@@ -660,6 +752,58 @@ mod tests {
         assert_eq!(cfg.bridge.port, 8765);
         assert_eq!(cfg.pipewire.frame_bytes(), 640);
         assert_eq!(cfg.satellite.wake_word_phrase, "hey dot");
+        assert_eq!(cfg.bridge.proactive_reply_timeout_sec, 15);
+        assert_eq!(cfg.bridge.mic_activity_rms_threshold, 450.0);
+        assert_eq!(cfg.bridge.mic_activity_min_ms, 120);
+        assert!(!cfg.satellite.allow_server_initiated_calls);
+        assert_eq!(cfg.satellite.proactive_earcon, "setup_mode");
+        assert!(!cfg.backends.chatgpt_dot_call.watch_proactive_messages);
+        assert_eq!(cfg.backends.chatgpt_dot_call.proactive_tag_prefix, "voice");
+    }
+
+    #[test]
+    fn validates_proactive_tag_prefix() {
+        for (prefix, valid) in [
+            ("voice", true),
+            ("dot_voice-2", true),
+            ("dot.voice", true),
+            ("", false),
+            (" voice", false),
+            ("voice:x", false),
+            ("vo[ce", false),
+            ("vo]ce", false),
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.backends.chatgpt_dot_call.proactive_tag_prefix = prefix.to_string();
+            assert_eq!(cfg.validate().is_ok(), valid, "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn validates_mic_activity() {
+        for (threshold, min_ms, valid) in [
+            (0.0, 120, false),
+            (f64::NAN, 120, false),
+            (f64::INFINITY, 120, false),
+            (32769.0, 120, false),
+            (32768.0, 1, true),
+            (450.0, 0, false),
+            (0.5, u64::MAX, true),
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.bridge.mic_activity_rms_threshold = threshold;
+            cfg.bridge.mic_activity_min_ms = min_ms;
+            assert_eq!(cfg.validate().is_ok(), valid, "{threshold}, {min_ms}");
+        }
+    }
+
+    #[test]
+    fn validates_proactive_reply_timeout() {
+        let mut cfg = AppConfig::default();
+        cfg.bridge.proactive_reply_timeout_sec = 0;
+        assert!(cfg.validate().is_err());
+        cfg.bridge.proactive_reply_timeout_sec = cfg.bridge.max_call_duration_sec + 1;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

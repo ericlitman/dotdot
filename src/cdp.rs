@@ -460,6 +460,12 @@ impl CdpBrowser {
         }
     }
 
+    pub async fn insert_text(&mut self, text: &str) -> Result<(), CdpError> {
+        self.call_page("Input.insertText", json!({ "text": text }))
+            .await?;
+        Ok(())
+    }
+
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }

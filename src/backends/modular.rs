@@ -309,7 +309,14 @@ impl ModularPipelineBackend {
             events.as_ref(),
         )
         .await;
+        Self::finish_turn(&state, events.as_ref(), result).await;
+    }
 
+    async fn finish_turn(
+        state: &Arc<Mutex<PipelineState>>,
+        events: Option<&mpsc::Sender<BackendEvent>>,
+        result: Result<(), String>,
+    ) {
         let mut guard = state.lock().await;
         guard.busy = false;
         guard.vad.reset();
@@ -318,7 +325,7 @@ impl ModularPipelineBackend {
 
         if let Err(err) = result {
             warn!(%err, "Modular pipeline turn failed");
-            if let Some(tx) = &events {
+            if let Some(tx) = events {
                 let _ = tx
                     .send(BackendEvent::Error {
                         code: "pipeline_error".to_string(),
@@ -328,7 +335,7 @@ impl ModularPipelineBackend {
             }
         }
 
-        if still_active && let Some(tx) = &events {
+        if still_active && let Some(tx) = events {
             let _ = tx
                 .send(BackendEvent::State {
                     state: SessionState::Listening,
@@ -464,21 +471,22 @@ impl ModularPipelineBackend {
             }
         }
 
-        // 3. Text-to-Speech (/audio/speech with response_format=pcm)
-        if let Some(tx) = events {
-            let _ = tx
-                .send(BackendEvent::State {
-                    state: SessionState::Speaking,
-                    reason: None,
-                })
-                .await;
-        }
+        Self::speak(config, dotenv_path, http, &reply, events).await
+    }
 
+    async fn speak(
+        config: &AppConfig,
+        dotenv_path: Option<&std::path::Path>,
+        http: &reqwest::Client,
+        text: &str,
+        events: Option<&mpsc::Sender<BackendEvent>>,
+    ) -> Result<(), String> {
+        let mp = &config.backends.modular_pipeline;
         let tts_url = join_endpoint(&mp.tts_base_url, "/audio/speech");
         let tts_payload = serde_json::json!({
             "model": mp.tts_model,
             "voice": mp.tts_voice,
-            "input": reply,
+            "input": text,
             "response_format": "pcm",
         });
         let mut tts_req = http.post(&tts_url).json(&tts_payload);
@@ -504,6 +512,9 @@ impl ModularPipelineBackend {
         let dst_rate = config.pipewire.sample_rate;
         let frame_bytes = config.pipewire.frame_bytes();
         let frame_interval = Duration::from_millis(u64::from(config.pipewire.frame_ms));
+        let Some(tx) = events else {
+            return Ok(());
+        };
 
         let mut pending_in = Vec::<u8>::new();
         let mut pending_out = Vec::<u8>::new();
@@ -527,14 +538,8 @@ impl ModularPipelineBackend {
 
             while pending_out.len() >= frame_bytes {
                 let frame: Vec<u8> = pending_out.drain(..frame_bytes).collect();
-                if let Some(tx) = events
-                    && tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err()
-                {
+                if !send_tts_frame(tx, frame, &mut sent_frames, frame_interval).await {
                     return Ok(());
-                }
-                sent_frames += 1;
-                if sent_frames > TTS_PREBUFFER_FRAMES {
-                    tokio::time::sleep(frame_interval).await;
                 }
             }
         }
@@ -545,29 +550,43 @@ impl ModularPipelineBackend {
             let converted = resample_mono_s16le(&pending_in[..even], src_rate, dst_rate);
             pending_out.extend_from_slice(&converted);
         }
-        if !pending_out.is_empty() {
-            while pending_out.len() >= frame_bytes {
-                let frame: Vec<u8> = pending_out.drain(..frame_bytes).collect();
-                if let Some(tx) = events
-                    && tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err()
-                {
-                    return Ok(());
-                }
-                sent_frames += 1;
-                if sent_frames > TTS_PREBUFFER_FRAMES {
-                    tokio::time::sleep(frame_interval).await;
-                }
-            }
-            if !pending_out.is_empty() {
-                pending_out.resize(frame_bytes, 0);
-                if let Some(tx) = events {
-                    let _ = tx.send(BackendEvent::DownlinkPcm(pending_out)).await;
-                }
+        for frame in pending_out.chunks(frame_bytes) {
+            let mut frame = frame.to_vec();
+            frame.resize(frame_bytes, 0);
+            if !send_tts_frame(tx, frame, &mut sent_frames, frame_interval).await {
+                return Ok(());
             }
         }
 
         Ok(())
     }
+}
+
+async fn send_tts_frame(
+    tx: &mpsc::Sender<BackendEvent>,
+    frame: Vec<u8>,
+    sent_frames: &mut usize,
+    frame_interval: Duration,
+) -> bool {
+    if *sent_frames == 0
+        && tx
+            .send(BackendEvent::State {
+                state: SessionState::Speaking,
+                reason: None,
+            })
+            .await
+            .is_err()
+    {
+        return false;
+    }
+    if tx.send(BackendEvent::DownlinkPcm(frame)).await.is_err() {
+        return false;
+    }
+    *sent_frames += 1;
+    if *sent_frames > TTS_PREBUFFER_FRAMES {
+        tokio::time::sleep(frame_interval).await;
+    }
+    true
 }
 
 impl VoiceBackend for ModularPipelineBackend {
@@ -611,10 +630,43 @@ impl VoiceBackend for ModularPipelineBackend {
         })
     }
 
+    fn start_proactive_call(
+        &self,
+        prompt: Option<String>,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.start_call().await?;
+            let Some(text) = prompt
+                .map(|p| p.trim().to_string())
+                .filter(|t| !t.is_empty())
+            else {
+                return Ok(());
+            };
+            let mut guard = self.state.lock().await;
+            guard.busy = true;
+            guard.history.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: text.clone(),
+            });
+            let events = guard.events.clone();
+            let cfg = self.config.clone();
+            let dotenv = self.dotenv_path.clone();
+            let http = self.http.clone();
+            let state = Arc::clone(&self.state);
+            guard.turn_task = Some(tokio::spawn(async move {
+                let result =
+                    Self::speak(&cfg, dotenv.as_deref(), &http, &text, events.as_ref()).await;
+                Self::finish_turn(&state, events.as_ref(), result).await;
+            }));
+            Ok(())
+        })
+    }
+
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             let mut guard = self.state.lock().await;
-            if let Some(task) = guard.turn_task.take() {
+            let task = guard.turn_task.take();
+            if let Some(task) = &task {
                 task.abort();
             }
             guard.call_active = false;
@@ -623,6 +675,9 @@ impl VoiceBackend for ModularPipelineBackend {
             guard.history.clear();
             let events = guard.events.clone();
             drop(guard);
+            if let Some(task) = task {
+                let _ = task.await;
+            }
 
             if let Some(tx) = events {
                 let _ = tx
@@ -636,11 +691,11 @@ impl VoiceBackend for ModularPipelineBackend {
         })
     }
 
-    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
+    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>> {
         Box::pin(async move {
             let mut guard = self.state.lock().await;
             if !guard.call_active || guard.muted || guard.busy {
-                return Ok(());
+                return Ok(false);
             }
             if let Some(utterance) = guard.vad.push_frame(&pcm) {
                 guard.busy = true;
@@ -653,7 +708,7 @@ impl VoiceBackend for ModularPipelineBackend {
                     Self::run_turn(cfg, dotenv, http, state, utterance, events).await;
                 }));
             }
-            Ok(())
+            Ok(true)
         })
     }
 

@@ -31,7 +31,7 @@ This document describes the security assumptions, privacy invariants, hardening 
 
 ## Constant-Time Bearer Token Authentication
 
-- Every WebSocket upgrade to `/ws` must present `Authorization: Bearer <token>`.
+- Every WebSocket upgrade to `/ws` and every HTTP control request under `/api/` must present `Authorization: Bearer <token>`. The bridge checks the token before it reads a request body, and rejects bodies larger than 64 KiB.
 - The expected secret is loaded from the environment variable named by `bridge.auth_token_env` (default `DOTDOT_TOKEN`), resolved from the process environment or `.env` — never embedded directly in `config.local.toml`.
 - Token comparison uses constant-time byte equality via the [`subtle`](https://crates.io/crates/subtle) crate to mitigate timing side-channel attacks.
 - `dotdot init` generates a cryptographically random token for `.env`. Rotate it by regenerating `DOTDOT_TOKEN` in `.env` and re-running `dotdot deploy`.
@@ -42,12 +42,15 @@ This document describes the security assumptions, privacy invariants, hardening 
 
 1. **No continuous cloud/bridge audio streaming:** While `idle`, `dotdot satellite` does **not** stream microphone audio to `dotdot bridge`. Audio streaming begins only when triggered by:
    - Pressing the physical Action button (`mt6779-keypad`, keycode `583`), or
-   - Detecting the configured wake word **locally on the Echo Dot** via `sherpa-onnx`.
+   - Detecting the configured wake word **locally on the Echo Dot** via `sherpa-onnx`, or
+   - A server-initiated call (`POST /api/calls`) that the Echo Dot accepts. The Echo Dot accepts only when `satellite.allow_server_initiated_calls = true` (default `false`) and hardware mute is off. It always plays a chime before it opens the microphone (even when `play_earcons = false`) and refuses the call if the chime fails. Any other `connecting` or `listening` state from the bridge keeps the microphone closed.
 2. **Hardware mute enforcement:** The Echo Dot's physical mute button state is read from Nura's `/run/biscuit-audio/muted`. While muted:
    - The Echo Dot LED ring stays solid red.
    - Microphone uplink frames are hard-gated and never transmitted while muted.
    - The mute state is propagated to the bridge backend (`ControlMessage::Mute`).
-3. **Bounded session duration:** `bridge.idle_timeout_sec` (default `90` s) and `bridge.max_call_duration_sec` (default `1800` s) automatically close idle or runaway voice sessions.
+   - Server-initiated calls are refused. Hardware mute takes precedence over `allow_server_initiated_calls`.
+3. **Bounded session duration:** `bridge.idle_timeout_sec` (default `90` s) and `bridge.max_call_duration_sec` (default `1800` s) automatically close idle or runaway voice sessions. A server-initiated call also ends if nobody replies within `bridge.proactive_reply_timeout_sec` (default `15` s) of the assistant's opening.
+4. **Per-device isolation:** With several Echo Dots connected, call audio and state go only to the device that owns the call. Another device disconnecting or pressing its button does not affect that call.
 
 ---
 

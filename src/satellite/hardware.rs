@@ -17,6 +17,9 @@ use tracing::{debug, info, warn};
 use crate::protocol::SessionState;
 
 pub const DEFAULT_EARCON_BINARY: &str = "/usr/bin/biscuit-earcon";
+const NURA_SETUP_CHIME_WAV: &str = "/usr/share/biscuit/biscuit-setup-chime.wav";
+const PROACTIVE_CHIME_TONES_HZ: [f64; 2] = [880.0, 1318.5];
+const PROACTIVE_CHIME_TONE: Duration = Duration::from_millis(150);
 pub const EV_KEY: u16 = 1;
 
 // ---------------------------------------------------------------------------
@@ -662,15 +665,10 @@ impl EarconPlayer {
         if !self.enabled {
             return;
         }
-        let trimmed = name.trim();
-        if trimmed.is_empty()
-            || !trimmed
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        let Some(trimmed) = valid_earcon_name(name) else {
             warn!(name = %name, "Ignoring invalid earcon name");
             return;
-        }
+        };
         if !self.binary_path.is_file() {
             debug!(
                 path = %self.binary_path.display(),
@@ -680,16 +678,7 @@ impl EarconPlayer {
             return;
         }
 
-        let mut cmd = Command::new(&self.binary_path);
-        cmd.arg(trimmed)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if !self.pipewire_runtime_dir.is_empty() {
-            cmd.env("XDG_RUNTIME_DIR", &self.pipewire_runtime_dir);
-        }
-
-        match cmd.spawn() {
+        match self.command().arg(trimmed).spawn() {
             Ok(mut child) => {
                 // Reap the short-lived child asynchronously so we never accumulate zombies.
                 tokio::spawn(async move {
@@ -706,6 +695,97 @@ impl EarconPlayer {
             }
         }
     }
+
+    /// Plays the chime that announces a server-initiated call, returning only once it has played.
+    ///
+    /// Nura's `biscuit-earcon` exits 0 without sound for unmapped names, so the named earcon is
+    /// used only when it resolves to a sound file; otherwise a synthesized two-tone chime is
+    /// written to `speaker`.
+    pub async fn play_proactive_chime(
+        &self,
+        name: &str,
+        speaker: &mut SpeakerPlayback,
+        sample_rate: u32,
+        channels: u16,
+    ) -> anyhow::Result<()> {
+        let name = valid_earcon_name(name);
+        if let Some(name) = name
+            && self.resolves_sound(name).await
+        {
+            return self.run_to_completion(name).await;
+        }
+        speaker
+            .write_pcm(&proactive_chime_pcm(sample_rate, channels))
+            .await?;
+        speaker.stdin.take();
+        let mut child = speaker.child.take().expect("write_pcm started player");
+        let status = child.wait().await?;
+        anyhow::ensure!(status.success(), "chime player exited with {status}");
+        Ok(())
+    }
+
+    async fn resolves_sound(&self, name: &str) -> bool {
+        if !self.binary_path.is_file() {
+            return false;
+        }
+        let resolved = self
+            .command()
+            .kill_on_drop(true)
+            .args(["--path", name])
+            .stdout(Stdio::piped())
+            .output()
+            .await
+            .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty());
+        resolved || (name == "setup_mode" && Path::new(NURA_SETUP_CHIME_WAV).is_file())
+    }
+
+    async fn run_to_completion(&self, name: &str) -> anyhow::Result<()> {
+        let status = self.command().kill_on_drop(true).arg(name).status().await?;
+        if !status.success() {
+            anyhow::bail!("{} {name} exited with {status}", self.binary_path.display());
+        }
+        Ok(())
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if !self.pipewire_runtime_dir.is_empty() {
+            cmd.env("XDG_RUNTIME_DIR", &self.pipewire_runtime_dir);
+        }
+        cmd
+    }
+}
+
+fn valid_earcon_name(name: &str) -> Option<&str> {
+    let trimmed = name.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    valid.then_some(trimmed)
+}
+
+fn proactive_chime_pcm(sample_rate: u32, channels: u16) -> Vec<u8> {
+    let tone_samples = sample_rate as usize * PROACTIVE_CHIME_TONE.as_millis() as usize / 1000;
+    let fade_samples = (tone_samples / 10).max(1) as f64;
+    let amplitude = 0.3 * f64::from(i16::MAX);
+    let mut pcm = Vec::with_capacity(
+        PROACTIVE_CHIME_TONES_HZ.len() * tone_samples * usize::from(channels) * 2,
+    );
+    for freq in PROACTIVE_CHIME_TONES_HZ {
+        for i in 0..tone_samples {
+            let envelope = (i.min(tone_samples - 1 - i) as f64 / fade_samples).min(1.0);
+            let phase = std::f64::consts::TAU * freq * i as f64 / f64::from(sample_rate);
+            let sample = ((phase.sin() * envelope * amplitude) as i16).to_le_bytes();
+            for _ in 0..channels {
+                pcm.extend_from_slice(&sample);
+            }
+        }
+    }
+    pcm
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -77,6 +78,132 @@ impl BrowserCallBackend {
         }
     }
 
+    pub(super) async fn eval_idle_page(&self, script: &str) -> Option<serde_json::Value> {
+        let mut inner = self.inner.lock().await;
+        if inner.call_active {
+            return None;
+        }
+        if !inner.browser.as_mut()?.is_alive() {
+            let audio_env = self.pipewire.lock().await.browser_audio_env();
+            if let Err(err) = Self::ensure_browser_ready(&self.spec, &mut inner, audio_env).await {
+                debug!(backend = self.spec.backend_name, %err, "Browser for message watcher is not ready");
+                return None;
+            }
+        }
+        let browser = inner.browser.as_mut()?;
+        let url = browser.current_url().await.ok()?;
+        if !(self.spec.is_on_target_url)(&url, &self.spec.url)
+            || browser
+                .find_visible_selector(&self.spec.selectors.active_call)
+                .await
+                .ok()?
+                .is_some()
+        {
+            return None;
+        }
+        browser.eval_json(script).await.ok()
+    }
+
+    async fn submit_prompt(
+        &self,
+        browser: &mut CdpBrowser,
+        text: &str,
+    ) -> Result<(), BackendError> {
+        let sels = &self.spec.selectors;
+        let runtime = |e: crate::cdp::CdpError| BackendError::Runtime(e.to_string());
+        let local_time = browser
+            .eval_json(
+                r#"(() => {
+                    try {
+                        return new Intl.DateTimeFormat('en-US', {
+                            weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+                            hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'long'
+                        }).format(new Date());
+                    } catch {
+                        return null;
+                    }
+                })()"#,
+            )
+            .await;
+        let prompt = match local_time {
+            Ok(serde_json::Value::String(time))
+                if time.contains(':')
+                    && (time.contains("AM") || time.contains("PM"))
+                    && !time.contains(['\r', '\n', '\u{2028}', '\u{2029}']) =>
+            {
+                format!("(Local time is {time}. Use this context silently unless asked.) {text}")
+            }
+            _ => text.to_owned(),
+        };
+        browser
+            .wait_and_click_first(&sels.chat_input, Duration::from_secs(5))
+            .await
+            .map_err(runtime)?
+            .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT chat input".into()))?;
+        let selectors = serde_json::to_string(&sels.chat_input)
+            .map_err(|e| BackendError::Runtime(e.to_string()))?;
+        let composer = browser
+            .call_page(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!(r#"(() => {{
+                        const el = document.activeElement;
+                        if (!el || !{selectors}.some(sel => {{
+                            try {{ return el.matches(sel); }} catch {{ return false; }}
+                        }})) return null;
+                        return ('value' in el ? el.value : el.textContent) === '' ? el : null;
+                    }})()"#)
+                }),
+            )
+            .await
+            .map_err(runtime)?;
+        let Some(editor) = composer["result"]["objectId"]
+            .as_str()
+            .filter(|_| composer["result"]["subtype"] == "node")
+        else {
+            return Err(BackendError::Runtime(
+                "ChatGPT composer is not focused or already holds a draft; opening not sent".into(),
+            ));
+        };
+        let sent = match browser.insert_text(&prompt).await {
+            Ok(()) => {
+                browser
+                    .wait_and_click_first(&sels.chat_send, Duration::from_secs(5))
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        if !matches!(sent, Ok(Some(_))) {
+            let _ = browser
+                .call_page(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": editor,
+                        "functionDeclaration": r#"function(expected) {
+                            if (document.activeElement !== this) return;
+                            const text = 'value' in this ? this.value : this.textContent;
+                            if (text !== expected) return;
+                            if ('value' in this) this.select();
+                            else getSelection().selectAllChildren(this);
+                            document.execCommand('delete');
+                        }"#,
+                        "arguments": [{"value": prompt}],
+                    }),
+                )
+                .await;
+        }
+        let _ = browser
+            .call_page("Runtime.releaseObject", json!({"objectId": editor}))
+            .await;
+        sent.map_err(runtime)?
+            .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT send button".into()))?;
+        info!(
+            chars = text.len(),
+            "Submitted opening message to ChatGPT Dot"
+        );
+        Ok(())
+    }
+
     async fn ensure_browser_ready(
         spec: &BrowserCallSpec,
         inner: &mut Inner,
@@ -87,7 +214,6 @@ impl BrowserCallBackend {
             None => true,
         };
         if needs_launch {
-            inner.browser.take();
             let binary = find_chrome_binary(&spec.executable_path)
                 .map_err(|e| BackendError::Unavailable(e.to_string()))?;
             let origin = Url::parse(&spec.url)
@@ -113,6 +239,9 @@ impl BrowserCallBackend {
             .await
             .map_err(|e| BackendError::Runtime(e.to_string()))?;
         if (spec.is_auth_redirect)(&cur) {
+            if let Some(browser) = inner.browser.take() {
+                browser.close().await;
+            }
             return Err(BackendError::Auth(spec.auth_expired_message.to_string()));
         }
         if !(spec.is_on_target_url)(&cur, &spec.url) {
@@ -187,9 +316,6 @@ impl VoiceBackend for BrowserCallBackend {
                         %msg,
                         "Browser voice session requires login; bridge will stay up and report auth_required on trigger"
                     );
-                    if let Some(browser) = inner.browser.take() {
-                        browser.close().await;
-                    }
                     Ok(())
                 }
                 Err(err) => Err(err),
@@ -198,6 +324,13 @@ impl VoiceBackend for BrowserCallBackend {
     }
 
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.start_proactive_call(None)
+    }
+
+    fn start_proactive_call(
+        &self,
+        prompt: Option<String>,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             let audio_env = {
                 let pw = self.pipewire.lock().await;
@@ -219,7 +352,17 @@ impl VoiceBackend for BrowserCallBackend {
                     .await
                     .map_err(|e| BackendError::Runtime(e.to_string()))?
                     .is_some();
+                let prompt = prompt.as_deref().map(str::trim).filter(|t| !t.is_empty());
+                if already_active && prompt.is_some() {
+                    return Err(BackendError::Runtime(format!(
+                        "{} is already in a voice call; opening not sent",
+                        self.spec.display_name
+                    )));
+                }
                 if !already_active {
+                    if let Some(text) = prompt {
+                        self.submit_prompt(browser, text).await?;
+                    }
                     let matched = browser
                         .wait_and_click_first(&sels.call_button, Duration::from_secs(10))
                         .await
@@ -274,6 +417,18 @@ impl VoiceBackend for BrowserCallBackend {
                     .map_err(|e| BackendError::Runtime(e.to_string()))?
             };
 
+            inner.call_active = true;
+            self.call_active_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+            if let Some(tx) = &inner.events {
+                let _ = tx
+                    .send(BackendEvent::State {
+                        state: SessionState::Listening,
+                        reason: None,
+                    })
+                    .await;
+            }
+
             let events_tx = inner.events.clone();
             let rms_thresh = self.spec.speaking_rms_threshold;
             let hold = Duration::from_millis(self.spec.speaking_hold_ms);
@@ -324,18 +479,6 @@ impl VoiceBackend for BrowserCallBackend {
                 }
             }));
 
-            inner.call_active = true;
-            self.call_active_flag
-                .store(true, std::sync::atomic::Ordering::Release);
-            if let Some(tx) = &inner.events {
-                let _ = tx
-                    .send(BackendEvent::State {
-                        state: SessionState::Listening,
-                        reason: None,
-                    })
-                    .await;
-            }
-
             // Watch active_call DOM selectors so remote hang-ups (e.g. "you can hang up")
             // immediately stop streams and turn off the Echo Dot LED ring.
             if let Some(prev) = inner.monitor_task.take() {
@@ -352,7 +495,7 @@ impl VoiceBackend for BrowserCallBackend {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut missing_streak = 0u8;
+                let mut saw_idle = false;
                 loop {
                     ticker.tick().await;
                     if !monitor_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -362,24 +505,15 @@ impl VoiceBackend for BrowserCallBackend {
                     if !inner.call_active {
                         break;
                     }
-                    let still_active = if let Some(browser) = inner.browser.as_mut()
+                    if let Some(browser) = inner.browser.as_mut()
                         && browser.is_alive()
                     {
-                        match browser.find_visible_selector(&active_sels).await {
-                            Ok(Some(_)) => true,
-                            Ok(None) => false,
-                            Err(_) => true, // transient CDP hiccup; wait for next tick
+                        let idle =
+                            matches!(browser.find_visible_selector(&active_sels).await, Ok(None));
+                        if !idle || !saw_idle {
+                            saw_idle = idle;
+                            continue;
                         }
-                    } else {
-                        false
-                    };
-                    if still_active {
-                        missing_streak = 0;
-                        continue;
-                    }
-                    missing_streak = missing_streak.saturating_add(1);
-                    if missing_streak < 2 {
-                        continue;
                     }
                     info!(
                         backend = backend_name,
@@ -389,9 +523,9 @@ impl VoiceBackend for BrowserCallBackend {
                     inner.call_active = false;
                     if let Some(h) = inner.downlink_task.take() {
                         h.abort();
+                        let _ = h.await;
                     }
                     let events_tx = inner.events.clone();
-                    drop(inner);
                     {
                         let mut pw = monitor_pw.lock().await;
                         pw.stop_streams().await;
@@ -416,11 +550,15 @@ impl VoiceBackend for BrowserCallBackend {
             self.call_active_flag
                 .store(false, std::sync::atomic::Ordering::Release);
             let mut inner = self.inner.lock().await;
+            if !inner.call_active {
+                return Ok(());
+            }
             if let Some(handle) = inner.monitor_task.take() {
                 handle.abort();
             }
             if let Some(handle) = inner.downlink_task.take() {
                 handle.abort();
+                let _ = handle.await;
             }
 
             if let Some(browser) = inner.browser.as_mut()
@@ -474,18 +612,19 @@ impl VoiceBackend for BrowserCallBackend {
         })
     }
 
-    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
+    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>> {
         Box::pin(async move {
             if !self
                 .call_active_flag
                 .load(std::sync::atomic::Ordering::Acquire)
                 || self.muted_flag.load(std::sync::atomic::Ordering::Acquire)
             {
-                return Ok(());
+                return Ok(false);
             }
             let mut pw = self.pipewire.lock().await;
             pw.write_uplink(&pcm)
                 .await
+                .map(|()| true)
                 .map_err(|e| BackendError::Runtime(e.to_string()))
         })
     }
@@ -532,6 +671,7 @@ impl VoiceBackend for BrowserCallBackend {
             }
             if let Some(handle) = inner.downlink_task.take() {
                 handle.abort();
+                let _ = handle.await;
             }
             if let Some(browser) = inner.browser.take() {
                 browser.close().await;

@@ -11,6 +11,12 @@ auth_token_env = "DOTDOT_TOKEN"
 backend = "chatgpt-dot-call"
 idle_timeout_sec = 90
 max_call_duration_sec = 1800
+# Server-initiated calls end if nobody replies within this many seconds of the assistant's opening
+proactive_reply_timeout_sec = 15
+mic_activity_rms_threshold = 450.0
+mic_activity_min_ms = 120
+# Serve an MCP endpoint at /mcp so ChatGPT can list and call Echo Dots (see docs/MCP.md)
+enable_mcp = false
 
 # Optional custom wake-word -> backend routing (keys match comma-separated phrases in
 # satellite.wake_word_phrase, normalized to lowercase with underscores):
@@ -34,6 +40,9 @@ headless = true
 executable_path = ""
 speaking_rms_threshold = 300.0
 speaking_hold_ms = 350
+# Start a call when the Dot posts a chat message tagged `[voice:<device_id>]` (see docs/PROACTIVE-MESSAGES.md)
+watch_proactive_messages = false
+proactive_tag_prefix = "voice"
 
 [backends.chatgpt_dot_call.selectors]
 call_button = [
@@ -58,6 +67,27 @@ unmute_button = [
 active_call = [
   'button[aria-label="Hang up"]',
   'button[aria-label*="End call" i]',
+]
+chat_input = [
+  '#prompt-textarea',
+  '[contenteditable="true"][role="textbox"]',
+  'textarea',
+]
+chat_send = [
+  'button[data-testid="send-button"]',
+  '#composer-submit-button',
+  'button[aria-label*="Send" i]',
+]
+# Assistant chat turns read by the proactive message watcher
+assistant_message = [
+  '.message-row[data-dot-message="true"] .message-text',
+  '[data-message-author-role="assistant"]',
+  'article[data-turn="assistant"]',
+]
+assistant_message_streaming = [
+  '[data-is-streaming="true"]',
+  '.result-streaming',
+  '[aria-busy="true"]',
 ]
 
 [backends.muse_gadget_call]
@@ -110,6 +140,10 @@ wake_word_threshold = 0.25
 wake_word_score = 1.5
 wake_word_threads = 1
 play_earcons = true
+# Let the bridge start calls on this device (POST /api/calls). The device always chimes before
+# opening the mic (even if play_earcons = false) and refuses while hardware mute is engaged.
+allow_server_initiated_calls = false
+proactive_earcon = "setup_mode"
 
 [deploy]
 ssh_host = "biscuit-XXXX.local"

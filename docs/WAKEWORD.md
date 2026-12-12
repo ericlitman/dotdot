@@ -2,9 +2,11 @@
 
 `dotdot` supports optional **on-device, open-vocabulary wake-word detection** on the Echo Dot 2nd Gen (Nura / postmarketOS, `aarch64` musl) using [`sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx) and `onnxruntime`.
 
-- **100% local:** Idle microphone audio is processed strictly on the Echo Dot's Cortex-A53 cores (pinned to CPUs `1-3` by OpenRC) and is never streamed over Wi-Fi until the wake word triggers.
+- **100% local:** Idle microphone audio is processed strictly on the Echo Dot's Cortex-A53 cores (pinned to CPUs `1-3` by OpenRC) and stays on the device.
 - **Zero overhead when disabled:** `dotdot` loads `libsherpa-onnx-c-api.so` dynamically via `dlopen` (`libloading`) only when `satellite.enable_wake_word = true`. If you only want Action-button activation, you do not need anything in this guide.
 - **Storage note:** On Nura, `/opt` is a tiny ~14 MB persist partition. Store all binaries, shared libraries, and wake-word models under `/var/lib/dotdot`.
+
+With wake-word detection enabled, say **“Hey Dot, hang up”** to end a call you started by voice or Action button, or a proactive call the Echo accepted. During a call, the Echo pauses idle wake phrases and listens for the full command on `call.sock` only while unmuted. Customizing the idle wake phrase leaves the command unchanged.
 
 ---
 
@@ -215,7 +217,7 @@ ssh biscuit-XXXX.local "/var/lib/dotdot/dotdot satellite check --config /var/lib
 1. Nura sockets and FIFOs (`/run/biscuit-mic/assistant.sock`, `/run/biscuit-mic/call.sock`, `/run/biscuit-ring/control`, `/run/biscuit-audio/muted`).
 2. Action button evdev device (`mt6779-keypad`).
 3. Dynamic loading of `libsherpa-onnx-c-api.so` + `libonnxruntime.so`.
-4. Loading of the Zipformer KWS model and tokenization of `wake_word_phrase`.
+4. Presence of the Zipformer KWS model files and tokenization of `wake_word_phrase` and `hey dot hang up`.
 
 If everything reports OK, say **"Hey Dot"** — the LED ring should spin blue and then glow solid cyan as the session connects.
 

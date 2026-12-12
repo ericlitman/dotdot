@@ -137,8 +137,12 @@ struct SatelliteOnlyToml<'a> {
 
 /// Render a satellite-only TOML configuration containing ONLY `[satellite]`.
 pub fn render_satellite_toml(config: &AppConfig) -> Result<String> {
+    let mut satellite = config.satellite.clone();
+    if !satellite.allow_server_initiated_calls {
+        satellite.proactive_earcon = SatelliteConfig::default().proactive_earcon;
+    }
     let wrapper = SatelliteOnlyToml {
-        satellite: &config.satellite,
+        satellite: &satellite,
     };
     let body = toml::to_string_pretty(&wrapper)
         .context("failed to serialize satellite-only TOML config")?;
@@ -679,6 +683,8 @@ mod tests {
         assert!(!rendered.contains("[bridge]"));
         assert!(!rendered.contains("[backends"));
         assert!(!rendered.contains("[deploy]"));
+        assert!(!rendered.contains("allow_server_initiated_calls"));
+        assert!(!rendered.contains("proactive_earcon"));
 
         // Must parse back cleanly as a valid AppConfig.
         let parsed: AppConfig = toml::from_str(&rendered).unwrap();
