@@ -201,9 +201,7 @@ impl ActiveCall {
     }
 
     fn on_owner_audio(&mut self, now: Instant, active_samples: usize, cfg: &BridgeConfig) {
-        if active_samples == 0
-            || (self.phase == CallPhase::SpeakingOpening && !self.backend.accepts_barge_in())
-        {
+        if active_samples == 0 {
             self.mic_activity_samples = 0;
             return;
         }
@@ -235,7 +233,7 @@ impl ActiveCall {
             CallPhase::WaitingForUserReply { deadline } if now >= deadline => {
                 Some("proactive_no_reply")
             }
-            CallPhase::Live
+            CallPhase::SpeakingOpening | CallPhase::Live
                 if now.saturating_duration_since(self.last_activity_at)
                     >= Duration::from_secs(cfg.idle_timeout_sec) =>
             {
@@ -494,6 +492,12 @@ impl Bridge {
         }
 
         match start.await {
+            Ok(()) if self.sender(device_id, conn_id).is_none() => {
+                warn!(call_id, %device_id, "Satellite disconnected while the call started");
+                self.end_call(call_id, "satellite_disconnected", |_| true)
+                    .await;
+                Err(ProactiveCallError::DeviceOffline(device_id.to_string()))
+            }
             Ok(()) => {
                 if let Some(call) = self
                     .call
@@ -539,20 +543,55 @@ impl Bridge {
     async fn stop_call_where(
         &self,
         reason: &str,
-        should_stop: impl FnOnce(&mut ActiveCall) -> bool,
+        should_stop: impl Fn(&mut ActiveCall) -> bool,
     ) -> bool {
-        let _guard = self.call_mutex.lock().await;
-        let (kind, call_id, stop_audio) = {
+        let call_id = {
+            let mut devices = self.devices.lock().unwrap();
             let mut call = self.call.lock().unwrap();
-            let Some(active) = call.as_mut() else {
+            let Some(active) = call.as_mut().filter(|c| c.phase != CallPhase::Stopping) else {
                 return false;
             };
-            if active.phase == CallPhase::Stopping || !should_stop(active) {
+            if !should_stop(active) {
+                return false;
+            }
+            if let Some(device) = devices
+                .get_mut(&active.device_id)
+                .filter(|d| d.conn_id == active.conn_id)
+                && device
+                    .pending_ack
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == active.call_id)
+                && let Some((_, ack)) = device.pending_ack.take()
+            {
+                let _ = ack.send(Err(reason.to_string()));
+                return true;
+            }
+            active.call_id
+        };
+        let _guard = self.call_mutex.lock().await;
+        self.end_call(call_id, reason, should_stop).await
+    }
+
+    async fn end_call(
+        &self,
+        call_id: u64,
+        reason: &str,
+        should_stop: impl FnOnce(&mut ActiveCall) -> bool,
+    ) -> bool {
+        let (kind, stop_audio) = {
+            let mut call = self.call.lock().unwrap();
+            let Some(active) = call
+                .as_mut()
+                .filter(|c| c.call_id == call_id && c.phase != CallPhase::Stopping)
+            else {
+                return false;
+            };
+            if !should_stop(active) {
                 return false;
             }
             active.phase = CallPhase::Stopping;
             active.stop_audio.send_replace(());
-            (active.backend, active.call_id, active.stop_audio.clone())
+            (active.backend, active.stop_audio.clone())
         };
         stop_audio.closed().await;
         if let Err(err) = self.backends[&kind].stop_call(reason.to_string()).await {
@@ -634,7 +673,7 @@ impl Bridge {
         }
     }
 
-    async fn register(&self, device_id: &str, device: ConnectedDevice) {
+    fn register(self: &Arc<Self>, device_id: &str, device: ConnectedDevice) {
         let previous = self
             .devices
             .lock()
@@ -644,8 +683,20 @@ impl Bridge {
             let old_conn_id = previous.conn_id;
             previous.close.notify_one();
             drop(previous);
-            self.stop_call_where("satellite_replaced", |c| c.conn_id == old_conn_id)
-                .await;
+            if self
+                .call
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.conn_id == old_conn_id)
+            {
+                let bridge = Arc::clone(self);
+                tokio::spawn(async move {
+                    bridge
+                        .stop_call_where("satellite_replaced", |c| c.conn_id == old_conn_id)
+                        .await;
+                });
+            }
         }
     }
 
@@ -707,17 +758,24 @@ impl Bridge {
         }
     }
 
-    fn note_uplink(
-        &self,
-        conn_id: u64,
-        active_samples: usize,
-    ) -> Option<(BackendKind, watch::Receiver<()>)> {
-        let mut call = self.call.lock().unwrap();
-        let active = call.as_mut().filter(|c| {
+    fn uplink_call(&self, conn_id: u64) -> Option<(u64, BackendKind, watch::Receiver<()>)> {
+        let call = self.call.lock().unwrap();
+        let active = call.as_ref().filter(|c| {
             c.conn_id == conn_id && !matches!(c.phase, CallPhase::Starting | CallPhase::Stopping)
         })?;
-        active.on_owner_audio(Instant::now(), active_samples, &self.config.bridge);
-        Some((active.backend, active.stop_audio.subscribe()))
+        Some((
+            active.call_id,
+            active.backend,
+            active.stop_audio.subscribe(),
+        ))
+    }
+
+    fn note_uplink(&self, call_id: u64, active_samples: usize) {
+        if let Some(active) = self.call.lock().unwrap().as_mut().filter(|c| {
+            c.call_id == call_id && !matches!(c.phase, CallPhase::Starting | CallPhase::Stopping)
+        }) {
+            active.on_owner_audio(Instant::now(), active_samples, &self.config.bridge);
+        }
     }
 
     async fn handle_trigger(
@@ -980,8 +1038,7 @@ impl Bridge {
                                 allow_server_initiated_calls,
                                 pending_ack: None,
                             },
-                        )
-                        .await;
+                        );
                         device_id = Some(hello_device_id);
                     }
                     Ok(ControlMessage::Trigger {
@@ -1062,16 +1119,18 @@ impl Bridge {
                         } else {
                             0
                         };
-                        if let Some((kind, mut stop)) = self.note_uplink(conn_id, active_samples) {
-                            tokio::select! {
+                        if let Some((call_id, kind, mut stop)) = self.uplink_call(conn_id) {
+                            let accepted = tokio::select! {
                                 biased;
-                                _ = stop.changed() => {}
+                                _ = stop.changed() => false,
                                 result = self.backends[&kind].send_uplink_pcm(frame.pcm) => {
-                                    if let Err(err) = result {
+                                    result.unwrap_or_else(|err| {
                                         debug!(conn_id, %err, "Failed forwarding uplink PCM to backend");
-                                    }
+                                        false
+                                    })
                                 }
-                            }
+                            };
+                            self.note_uplink(call_id, if accepted { active_samples } else { 0 });
                         }
                     }
                     Ok(frame) => {
@@ -1352,15 +1411,14 @@ mod tests {
             })
         }
 
-        fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
+        fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>> {
             Box::pin(async move {
-                if self.call_active.load(AtomicOrdering::SeqCst)
-                    && !self.muted.load(AtomicOrdering::SeqCst)
-                    && let Some(tx) = self.events.lock().await.as_ref()
-                {
+                let accepted = self.call_active.load(AtomicOrdering::SeqCst)
+                    && !self.muted.load(AtomicOrdering::SeqCst);
+                if accepted && let Some(tx) = self.events.lock().await.as_ref() {
                     let _ = tx.send(BackendEvent::DownlinkPcm(pcm)).await;
                 }
-                Ok(())
+                Ok(accepted)
             })
         }
 
@@ -1613,6 +1671,13 @@ mod tests {
         assert_eq!(
             silent_after_opening.tick(at(75), &cfg),
             Some("proactive_no_reply")
+        );
+
+        let mut stalled_opening = started();
+        stalled_opening.on_backend_state(SessionState::Speaking, at(2), &cfg);
+        assert_eq!(
+            stalled_opening.tick(at(2 + cfg.idle_timeout_sec), &cfg),
+            Some("idle_timeout")
         );
 
         let mut replied = started();

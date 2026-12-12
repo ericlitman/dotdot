@@ -62,7 +62,9 @@ pub trait VoiceBackend: Send + Sync {
         self.start_call()
     }
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
-    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;
+    /// Forwards one uplink PCM frame and reports whether the call accepted it instead of
+    /// discarding it.
+    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>>;
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), BackendError>>;
     fn shutdown(&self) -> BoxFuture<'_, ()>;
 }

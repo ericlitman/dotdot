@@ -972,6 +972,7 @@ pub struct MuseGadgetBackend {
     inner: Arc<Mutex<Inner>>,
     call_active_flag: Arc<AtomicBool>,
     muted_flag: Arc<AtomicBool>,
+    uplink_held: Arc<AtomicBool>,
 }
 
 impl MuseGadgetBackend {
@@ -986,6 +987,7 @@ impl MuseGadgetBackend {
             })),
             call_active_flag: Arc::new(AtomicBool::new(false)),
             muted_flag: Arc::new(AtomicBool::new(false)),
+            uplink_held: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -1331,12 +1333,14 @@ impl VoiceBackend for MuseGadgetBackend {
             let (cmd_tx, mut cmd_rx) = mpsc::channel::<CallCommand>(128);
             let call_active_flag = Arc::clone(&self.call_active_flag);
             let muted_flag = Arc::clone(&self.muted_flag);
+            let uplink_held = Arc::clone(&self.uplink_held);
             let inner_ref = Arc::clone(&self.inner);
 
             let rms_thresh = cfg.speaking_rms_threshold;
             let hold = Duration::from_millis(cfg.speaking_hold_ms);
             let half_duplex = cfg.half_duplex;
 
+            uplink_held.store(false, Ordering::Release);
             call_active_flag.store(true, Ordering::Release);
             if let Some(tx) = &events_tx {
                 let _ = tx
@@ -1367,6 +1371,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 playout_ticker.tick().await;
 
                 loop {
+                    uplink_held.store(input_held || (half_duplex && speaking), Ordering::Release);
                     tokio::select! {
                         _ = ping_ticker.tick() => {
                             if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
@@ -1421,10 +1426,7 @@ impl VoiceBackend for MuseGadgetBackend {
                         cmd = cmd_rx.recv() => {
                             match cmd {
                                 Some(CallCommand::UplinkPcm(pcm16)) => {
-                                    if muted_flag.load(Ordering::Acquire) || input_held {
-                                        continue;
-                                    }
-                                    if half_duplex && speaking {
+                                    if muted_flag.load(Ordering::Acquire) || input_held || (half_duplex && speaking) {
                                         continue;
                                     }
                                     uplink_16k_buf.extend_from_slice(&pcm16);
@@ -1663,21 +1665,19 @@ impl VoiceBackend for MuseGadgetBackend {
         })
     }
 
-    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
+    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>> {
         Box::pin(async move {
             if !self.call_active_flag.load(Ordering::Acquire)
                 || self.muted_flag.load(Ordering::Acquire)
+                || self.uplink_held.load(Ordering::Acquire)
             {
-                return Ok(());
+                return Ok(false);
             }
             let tx = {
                 let inner = self.inner.lock().await;
                 inner.active.as_ref().map(|a| a.cmd_tx.clone())
             };
-            if let Some(tx) = tx {
-                let _ = tx.try_send(CallCommand::UplinkPcm(pcm));
-            }
-            Ok(())
+            Ok(tx.is_some_and(|tx| tx.try_send(CallCommand::UplinkPcm(pcm)).is_ok()))
         })
     }
 

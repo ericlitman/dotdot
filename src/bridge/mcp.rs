@@ -185,8 +185,8 @@ mod tests {
         fn stop_call(&self, _: String) -> BoxFuture<'_, Result<(), BackendError>> {
             Box::pin(async { Ok(()) })
         }
-        fn send_uplink_pcm(&self, _: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
-            Box::pin(async { Ok(()) })
+        fn send_uplink_pcm(&self, _: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>> {
+            Box::pin(async { Ok(false) })
         }
         fn set_muted(&self, _: bool) -> BoxFuture<'_, Result<(), BackendError>> {
             Box::pin(async { Ok(()) })

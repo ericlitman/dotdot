@@ -192,7 +192,7 @@ impl VoiceBackend for ChatGptDotBackend {
         self.inner.stop_call(reason)
     }
 
-    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
+    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>> {
         self.inner.send_uplink_pcm(pcm)
     }
 

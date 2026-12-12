@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -82,7 +83,7 @@ impl BrowserCallBackend {
         if inner.call_active {
             return None;
         }
-        if !inner.browser.as_mut().is_some_and(CdpBrowser::is_alive) {
+        if !inner.browser.as_mut()?.is_alive() {
             let audio_env = self.pipewire.lock().await.browser_audio_env();
             if let Err(err) = Self::ensure_browser_ready(&self.spec, &mut inner, audio_env).await {
                 debug!(backend = self.spec.backend_name, %err, "Browser for message watcher is not ready");
@@ -139,34 +140,62 @@ impl BrowserCallBackend {
             .await
             .map_err(runtime)?
             .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT chat input".into()))?;
-        let input_json = serde_json::to_string(&sels.chat_input)
+        let selectors = serde_json::to_string(&sels.chat_input)
             .map_err(|e| BackendError::Runtime(e.to_string()))?;
-        let focused_empty = browser
-            .eval_json(&format!(
-                r#"(() => {{
-                    const el = document.activeElement;
-                    const isComposer = el && {input_json}.some(sel => {{
-                        try {{
-                            return el.matches(sel);
-                        }} catch {{
-                            return false;
-                        }}
-                    }});
-                    return Boolean(isComposer) && ('value' in el ? el.value : el.textContent).trim() === '';
-                }})()"#
-            ))
+        let composer = browser
+            .call_page(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!(r#"(() => {{
+                        const el = document.activeElement;
+                        if (!el || !{selectors}.some(sel => {{
+                            try {{ return el.matches(sel); }} catch {{ return false; }}
+                        }})) return null;
+                        return ('value' in el ? el.value : el.textContent) === '' ? el : null;
+                    }})()"#)
+                }),
+            )
             .await
             .map_err(runtime)?;
-        if focused_empty != serde_json::Value::Bool(true) {
+        let Some(editor) = composer["result"]["objectId"]
+            .as_str()
+            .filter(|_| composer["result"]["subtype"] == "node")
+        else {
             return Err(BackendError::Runtime(
                 "ChatGPT composer is not focused or already holds a draft; opening not sent".into(),
             ));
+        };
+        let sent = match browser.insert_text(&prompt).await {
+            Ok(()) => {
+                browser
+                    .wait_and_click_first(&sels.chat_send, Duration::from_secs(5))
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        if !matches!(sent, Ok(Some(_))) {
+            let _ = browser
+                .call_page(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": editor,
+                        "functionDeclaration": r#"function(expected) {
+                            if (document.activeElement !== this) return;
+                            const text = 'value' in this ? this.value : this.textContent;
+                            if (text !== expected) return;
+                            if ('value' in this) this.select();
+                            else getSelection().selectAllChildren(this);
+                            document.execCommand('delete');
+                        }"#,
+                        "arguments": [{"value": prompt}],
+                    }),
+                )
+                .await;
         }
-        browser.insert_text(&prompt).await.map_err(runtime)?;
-        browser
-            .wait_and_click_first(&sels.chat_send, Duration::from_secs(5))
-            .await
-            .map_err(runtime)?
+        let _ = browser
+            .call_page("Runtime.releaseObject", json!({"objectId": editor}))
+            .await;
+        sent.map_err(runtime)?
             .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT send button".into()))?;
         info!(
             chars = text.len(),
@@ -185,7 +214,6 @@ impl BrowserCallBackend {
             None => true,
         };
         if needs_launch {
-            inner.browser.take();
             let binary = find_chrome_binary(&spec.executable_path)
                 .map_err(|e| BackendError::Unavailable(e.to_string()))?;
             let origin = Url::parse(&spec.url)
@@ -211,6 +239,9 @@ impl BrowserCallBackend {
             .await
             .map_err(|e| BackendError::Runtime(e.to_string()))?;
         if (spec.is_auth_redirect)(&cur) {
+            if let Some(browser) = inner.browser.take() {
+                browser.close().await;
+            }
             return Err(BackendError::Auth(spec.auth_expired_message.to_string()));
         }
         if !(spec.is_on_target_url)(&cur, &spec.url) {
@@ -285,9 +316,6 @@ impl VoiceBackend for BrowserCallBackend {
                         %msg,
                         "Browser voice session requires login; bridge will stay up and report auth_required on trigger"
                     );
-                    if let Some(browser) = inner.browser.take() {
-                        browser.close().await;
-                    }
                     Ok(())
                 }
                 Err(err) => Err(err),
@@ -460,10 +488,6 @@ impl VoiceBackend for BrowserCallBackend {
             let monitor_pw = Arc::clone(&self.pipewire);
             let monitor_flag = Arc::clone(&self.call_active_flag);
             let active_sels = self.spec.selectors.active_call.clone();
-            let idle_sels = self.spec.selectors.call_button.clone();
-            let target_url = self.spec.url.clone();
-            let is_auth_redirect = self.spec.is_auth_redirect;
-            let is_on_target_url = self.spec.is_on_target_url;
             let backend_name = self.spec.backend_name;
             let display_name = self.spec.display_name;
             inner.monitor_task = Some(tokio::spawn(async move {
@@ -484,17 +508,8 @@ impl VoiceBackend for BrowserCallBackend {
                     if let Some(browser) = inner.browser.as_mut()
                         && browser.is_alive()
                     {
-                        let left_page = matches!(
-                            browser.current_url().await,
-                            Ok(url) if is_auth_redirect(&url) || !is_on_target_url(&url, &target_url)
-                        );
                         let idle =
-                            matches!(browser.find_visible_selector(&active_sels).await, Ok(None))
-                                && (left_page
-                                    || matches!(
-                                        browser.find_visible_selector(&idle_sels).await,
-                                        Ok(Some(_))
-                                    ));
+                            matches!(browser.find_visible_selector(&active_sels).await, Ok(None));
                         if !idle || !saw_idle {
                             saw_idle = idle;
                             continue;
@@ -597,18 +612,19 @@ impl VoiceBackend for BrowserCallBackend {
         })
     }
 
-    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
+    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>> {
         Box::pin(async move {
             if !self
                 .call_active_flag
                 .load(std::sync::atomic::Ordering::Acquire)
                 || self.muted_flag.load(std::sync::atomic::Ordering::Acquire)
             {
-                return Ok(());
+                return Ok(false);
             }
             let mut pw = self.pipewire.lock().await;
             pw.write_uplink(&pcm)
                 .await
+                .map(|()| true)
                 .map_err(|e| BackendError::Runtime(e.to_string()))
         })
     }

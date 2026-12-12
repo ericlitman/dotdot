@@ -691,11 +691,11 @@ impl VoiceBackend for ModularPipelineBackend {
         })
     }
 
-    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>> {
+    fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<bool, BackendError>> {
         Box::pin(async move {
             let mut guard = self.state.lock().await;
             if !guard.call_active || guard.muted || guard.busy {
-                return Ok(());
+                return Ok(false);
             }
             if let Some(utterance) = guard.vad.push_frame(&pcm) {
                 guard.busy = true;
@@ -708,7 +708,7 @@ impl VoiceBackend for ModularPipelineBackend {
                     Self::run_turn(cfg, dotenv, http, state, utterance, events).await;
                 }));
             }
-            Ok(())
+            Ok(true)
         })
     }
 

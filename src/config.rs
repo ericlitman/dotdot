@@ -81,13 +81,6 @@ impl BackendKind {
         }
     }
 
-    pub(crate) fn accepts_barge_in(self) -> bool {
-        match self {
-            Self::ChatgptDotCall | Self::MuseGadgetCall => true,
-            Self::ModularPipeline => false,
-        }
-    }
-
     pub(crate) fn supports_opening_prompt(self) -> bool {
         match self {
             Self::ChatgptDotCall | Self::ModularPipeline => true,
