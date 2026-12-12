@@ -4,22 +4,24 @@ use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use libloading::Library;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::SatelliteConfig;
 use crate::protocol::DEFAULT_SAMPLE_RATE;
+use crate::satellite::daemon::Uplink;
 
 /// 100 ms at 16 kHz mono PCM16.
 pub const KWS_CHUNK_SAMPLES: usize = 1600;
 pub const KWS_CHUNK_BYTES: usize = KWS_CHUNK_SAMPLES * 2;
+const HANGUP_PHRASE: &str = "hey dot hang up";
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(2);
 pub const SENTENCEPIECE_UNDERLINE: char = '\u{2581}'; // '▁'
 
@@ -785,6 +787,7 @@ pub fn validate_sherpa_runtime(
     let model_files = discover_model_files(model_dir)?;
     let vocab = BpeVocab::from_file(&model_files.tokens)?;
     let tokenized_keywords = tokenize_keywords_phrase(phrase, &vocab)?;
+    tokenize_keywords_phrase(HANGUP_PHRASE, &vocab)?;
     let api = SherpaApi::load()?;
     Ok(SherpaRuntimeInfo {
         lib_path: api.lib_path.clone(),
@@ -812,11 +815,14 @@ struct SherpaKwsEngine {
 unsafe impl Send for SherpaKwsEngine {}
 
 impl SherpaKwsEngine {
-    fn new(cfg: &SatelliteConfig) -> Result<(Self, SherpaRuntimeInfo), WakeWordError> {
+    fn new(
+        cfg: &SatelliteConfig,
+        phrase: &str,
+    ) -> Result<(Self, SherpaRuntimeInfo), WakeWordError> {
         let model_dir = Path::new(&cfg.wake_word_model);
         let model_files = discover_model_files(model_dir)?;
         let vocab = BpeVocab::from_file(&model_files.tokens)?;
-        let tokenized_keywords = tokenize_keywords_phrase(&cfg.wake_word_phrase, &vocab)?;
+        let tokenized_keywords = tokenize_keywords_phrase(phrase, &vocab)?;
         let api = SherpaApi::load()?;
 
         let encoder_c = CString::new(model_files.encoder.to_string_lossy().as_bytes())?;
@@ -926,12 +932,6 @@ impl SherpaKwsEngine {
             return Err(WakeWordError::SpotterCreateFailed);
         }
 
-        let stream = unsafe { (api.create_stream)(spotter) };
-        if stream.is_null() {
-            unsafe { (api.destroy_spotter)(spotter) };
-            return Err(WakeWordError::StreamCreateFailed);
-        }
-
         let info = SherpaRuntimeInfo {
             lib_path: api.lib_path.clone(),
             version: api.version,
@@ -940,14 +940,25 @@ impl SherpaKwsEngine {
             tokenized_keywords,
         };
 
-        Ok((
-            Self {
-                stream,
-                spotter,
-                api,
-            },
-            info,
-        ))
+        let mut engine = Self {
+            stream: std::ptr::null(),
+            spotter,
+            api,
+        };
+        engine.replace_stream()?;
+        Ok((engine, info))
+    }
+
+    fn replace_stream(&mut self) -> Result<(), WakeWordError> {
+        let stream = unsafe { (self.api.create_stream)(self.spotter) };
+        if stream.is_null() {
+            return Err(WakeWordError::StreamCreateFailed);
+        }
+        if !self.stream.is_null() {
+            unsafe { (self.api.destroy_stream)(self.stream) };
+        }
+        self.stream = stream;
+        Ok(())
     }
 
     fn reset(&mut self) {
@@ -1004,6 +1015,82 @@ impl Drop for SherpaKwsEngine {
 // Dedicated OS Worker Thread
 // ---------------------------------------------------------------------------
 
+pub(super) struct HangupFrame {
+    pub pcm: Vec<u8>,
+    pub segment: Weak<watch::Receiver<bool>>,
+    pub uplink: mpsc::Sender<Uplink>,
+}
+
+impl HangupFrame {
+    fn is_current(&self, is_muted: &AtomicBool) -> bool {
+        !is_muted.load(Ordering::Acquire)
+            && !self.uplink.is_closed()
+            && self
+                .segment
+                .upgrade()
+                .is_some_and(|mute| matches!(mute.has_changed(), Ok(false)))
+    }
+}
+
+pub(super) fn start_hangup_worker(
+    cfg: &SatelliteConfig,
+    is_muted: Arc<AtomicBool>,
+    capacity: usize,
+) -> Option<mpsc::Sender<HangupFrame>> {
+    let (tx, mut rx) = mpsc::channel::<HangupFrame>(capacity);
+    let cfg = cfg.clone();
+    let worker = std::thread::Builder::new()
+        .name("dotdot-hangup".to_string())
+        .spawn(move || {
+            let (mut engine, _) = match SherpaKwsEngine::new(&cfg, HANGUP_PHRASE) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    warn!(%err, "In-call hang-up detector unavailable");
+                    return;
+                }
+            };
+            info!("In-call hang-up detector ready");
+            let mut segment = Weak::new();
+            let mut samples = Vec::with_capacity(KWS_CHUNK_SAMPLES);
+            while let Some(frame) = rx.blocking_recv() {
+                if !frame.is_current(&is_muted) {
+                    continue;
+                }
+                if !segment.ptr_eq(&frame.segment) {
+                    if let Err(err) = engine.replace_stream() {
+                        warn!(%err, "In-call hang-up detector unavailable");
+                        return;
+                    }
+                    samples.clear();
+                    segment = frame.segment.clone();
+                }
+                samples.extend(
+                    frame
+                        .pcm
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| i16::from_le_bytes(*bytes) as f32 / 32768.0),
+                );
+                if samples.len() < KWS_CHUNK_SAMPLES {
+                    continue;
+                }
+                if frame.is_current(&is_muted)
+                    && engine.process_chunk(&samples).as_deref() == Some("hey_dot_hang_up")
+                    && frame.is_current(&is_muted)
+                {
+                    let _ = frame.uplink.blocking_send(Uplink::HangUp(frame.segment));
+                }
+                samples.clear();
+            }
+        });
+    if let Err(err) = worker {
+        warn!(%err, "Could not start in-call hang-up detector");
+        return None;
+    }
+    Some(tx)
+}
+
 pub struct WakeWordHandle {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -1054,7 +1141,7 @@ pub fn start_wake_word_worker_with_cooldown(
     trigger_tx: mpsc::Sender<String>,
     cooldown: Duration,
 ) -> Option<WakeWordHandle> {
-    let (mut engine, runtime_info) = match SherpaKwsEngine::new(cfg) {
+    let (mut engine, runtime_info) = match SherpaKwsEngine::new(cfg, &cfg.wake_word_phrase) {
         Ok(pair) => pair,
         Err(err) => {
             warn!(
