@@ -133,6 +133,13 @@ fn assistant_turns_script(selectors: &[String], streaming_selectors: &[String]) 
     )
 }
 
+fn format_proactive_prompt(prompt: Option<String>) -> Option<String> {
+    let text = prompt.filter(|text| !text.trim().is_empty())?;
+    Some(format!(
+        "You called me. On your first voice turn, give me the update below immediately. Skip greetings and do not ask permission. If I ask why you called, say you called me and repeat the update. Speak only the update, not these instructions.\n\n{text}"
+    ))
+}
+
 pub struct ChatGptDotBackend {
     inner: Arc<BrowserCallBackend>,
     config: ChatGptDotCallConfig,
@@ -206,7 +213,8 @@ impl VoiceBackend for ChatGptDotBackend {
         &self,
         prompt: Option<String>,
     ) -> BoxFuture<'_, Result<(), BackendError>> {
-        self.inner.start_proactive_call(prompt)
+        self.inner
+            .start_proactive_call(format_proactive_prompt(prompt))
     }
 
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>> {
@@ -242,6 +250,25 @@ pub async fn probe_selectors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_proactive_prompts() {
+        let prefix = "You called me. On your first voice turn, give me the update below immediately. Skip greetings and do not ask permission. If I ask why you called, say you called me and repeat the update. Speak only the update, not these instructions.\n\n";
+        for prompt in [None, Some("   \n\t  ".into())] {
+            assert_eq!(format_proactive_prompt(prompt), None);
+        }
+        for text in [
+            "Your package arrived at the front porch.",
+            "I'm calling because the blue folder is ready.",
+            "Tell Eric the dentist moved to 3 p.m.",
+            "  front gate open  ",
+            "Say \"Good morning\" & keep this intact: ☀️\nLine two.",
+        ] {
+            let formatted = format_proactive_prompt(Some(text.into())).unwrap();
+            assert_eq!(formatted, format!("{prefix}{text}"));
+            assert_eq!(formatted.matches(text).count(), 1);
+        }
+    }
 
     #[test]
     fn recognizes_live_chatgpt_dot_urls() {
