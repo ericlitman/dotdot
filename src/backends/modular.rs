@@ -157,6 +157,10 @@ impl UtteranceVad {
         }
     }
 
+    pub(super) fn at_limit(&self, pcm: &[u8]) -> bool {
+        pcm.len() >= self.max_utterance_bytes
+    }
+
     fn finish_utterance(&mut self) -> Vec<u8> {
         self.state = VadState::WaitingForSpeech;
         self.trailing_silence_bytes = 0;
@@ -211,6 +215,47 @@ fn detect_pcm_rate_from_content_type(content_type: Option<&str>) -> u32 {
     DEFAULT_OPENAI_TTS_PCM_RATE
 }
 
+pub(super) async fn transcribe(
+    config: &AppConfig,
+    dotenv_path: Option<&std::path::Path>,
+    http: &reqwest::Client,
+    utterance_pcm: &[u8],
+) -> Result<String, String> {
+    let mp = &config.backends.modular_pipeline;
+    let wav = wrap_pcm_as_wav(
+        utterance_pcm,
+        config.pipewire.sample_rate,
+        config.pipewire.channels,
+    );
+    let stt_url = join_endpoint(&mp.stt_base_url, "/audio/transcriptions");
+    let part = Part::bytes(wav)
+        .file_name("utterance.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| format!("failed to construct STT multipart payload: {e}"))?;
+    let form = Form::new()
+        .text("model", mp.stt_model.clone())
+        .part("file", part);
+
+    let mut stt_req = http.post(&stt_url).multipart(form);
+    if let Some(key) = resolve_optional_secret(&mp.stt_api_key_env, dotenv_path) {
+        stt_req = stt_req.bearer_auth(key);
+    }
+    let stt_resp = stt_req
+        .send()
+        .await
+        .map_err(|e| format!("STT request to {stt_url} failed: {e}"))?;
+    if !stt_resp.status().is_success() {
+        let status = stt_resp.status();
+        let body = stt_resp.text().await.unwrap_or_default();
+        return Err(format!("STT endpoint returned {status}: {body}"));
+    }
+    let stt_body = stt_resp
+        .text()
+        .await
+        .map_err(|e| format!("failed reading STT response body: {e}"))?;
+    Ok(stt_body)
+}
+
 fn join_endpoint(base_url: &str, suffix: &str) -> String {
     format!(
         "{}/{}",
@@ -226,8 +271,8 @@ struct ChatMessage {
 }
 
 #[derive(Debug, Deserialize)]
-struct SttResponse {
-    text: String,
+pub(super) struct SttResponse {
+    pub(super) text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -349,37 +394,7 @@ impl ModularPipelineBackend {
         let mp = &config.backends.modular_pipeline;
 
         // 1. Speech-to-Text (/audio/transcriptions)
-        let wav = wrap_pcm_as_wav(
-            utterance_pcm,
-            config.pipewire.sample_rate,
-            config.pipewire.channels,
-        );
-        let stt_url = join_endpoint(&mp.stt_base_url, "/audio/transcriptions");
-        let part = Part::bytes(wav)
-            .file_name("utterance.wav")
-            .mime_str("audio/wav")
-            .map_err(|e| format!("failed to construct STT multipart payload: {e}"))?;
-        let form = Form::new()
-            .text("model", mp.stt_model.clone())
-            .part("file", part);
-
-        let mut stt_req = http.post(&stt_url).multipart(form);
-        if let Some(key) = resolve_optional_secret(&mp.stt_api_key_env, dotenv_path) {
-            stt_req = stt_req.bearer_auth(key);
-        }
-        let stt_resp = stt_req
-            .send()
-            .await
-            .map_err(|e| format!("STT request to {stt_url} failed: {e}"))?;
-        if !stt_resp.status().is_success() {
-            let status = stt_resp.status();
-            let body = stt_resp.text().await.unwrap_or_default();
-            return Err(format!("STT endpoint returned {status}: {body}"));
-        }
-        let stt_body = stt_resp
-            .text()
-            .await
-            .map_err(|e| format!("failed reading STT response body: {e}"))?;
+        let stt_body = transcribe(config, dotenv_path, http, utterance_pcm).await?;
         let transcript = serde_json::from_str::<SttResponse>(&stt_body)
             .map(|r| r.text)
             .unwrap_or(stt_body)
@@ -766,6 +781,70 @@ mod tests {
         for chunk in output.as_chunks::<2>().0 {
             let sample = i16::from_le_bytes(*chunk);
             assert_eq!(sample, 1000);
+        }
+    }
+    #[tokio::test]
+    async fn modular_accepts_plain_text_and_continues_listening() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let turns = count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/audio/transcriptions", post(|| async { "plain speech" }))
+            .route(
+                "/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let count = count.clone();
+                    async move {
+                        assert_eq!(
+                            body["messages"].as_array().unwrap().last().unwrap()["content"],
+                            "plain speech"
+                        );
+                        count.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({"choices":[{"message":{"content":"ok"}}]}))
+                    }
+                }),
+            )
+            .route("/audio/speech", post(|| async { vec![0u8; 640] }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cfg = AppConfig::default();
+        let mp = &mut cfg.backends.modular_pipeline;
+        mp.stt_base_url = url.clone();
+        mp.llm_base_url = url.clone();
+        mp.tts_base_url = url;
+        mp.stt_api_key_env = String::new();
+        mp.tts_api_key_env = String::new();
+        mp.llm_api_key_env = String::new();
+        mp.vad_silence_ms = 20;
+        let backend = ModularPipelineBackend::new(cfg, None);
+        let (tx, mut rx) = mpsc::channel(16);
+        backend.start(tx).await.unwrap();
+        backend.start_call().await.unwrap();
+        rx.recv().await.unwrap();
+        for turn in 1..=2 {
+            backend
+                .send_uplink_pcm(make_frame(1000, 320))
+                .await
+                .unwrap();
+            backend.send_uplink_pcm(make_frame(0, 320)).await.unwrap();
+            loop {
+                match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    BackendEvent::State {
+                        state: SessionState::Listening,
+                        ..
+                    } => break,
+                    BackendEvent::Error { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(turns.load(Ordering::Relaxed), turn);
         }
     }
 }

@@ -394,6 +394,7 @@ pub fn run_init_with_options(
             };
             let enable_wake = cfg.satellite.enable_wake_word
                 || assistants.len() > 1
+                || assistants.contains(&BackendKind::T3Thread)
                 || !cli_wake_overrides.is_empty();
             let mut wake_pairs: Vec<(BackendKind, String)> = Vec::new();
             for &kind in &assistants {
@@ -454,6 +455,7 @@ pub fn run_init_with_options(
 
             let default_wake = cfg.satellite.enable_wake_word
                 || assistants.len() > 1
+                || assistants.contains(&BackendKind::T3Thread)
                 || !cli_wake_overrides.is_empty();
             let wake = prompt_yes_no("Enable on-device wake words via sherpa-onnx?", default_wake)?;
 
@@ -554,6 +556,13 @@ pub fn run_init_with_options(
         println!(
             "  {step}. Pair Meta Muse once into {} (see docs/MUSE.md)",
             cfg.resolve_muse_gadget_state_dir().display()
+        );
+        step += 1;
+    }
+    if selected_assistants.contains(&BackendKind::T3Thread) {
+        println!(
+            "  {step}. Configure transcription and run dotdot t3 login --config {} --url <T3-MCP-URL> (see docs/T3.md)",
+            config_path.display()
         );
         step += 1;
     }

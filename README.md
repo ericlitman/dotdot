@@ -95,7 +95,7 @@ cargo install --locked --git https://github.com/buddyh/dotdot --tag v0.2.0 dotdo
 dotdot init
 ```
 
-The interactive wizard detects your LAN IP and Echo Dot mDNS hostname, creates `.env` (mode `0600` with a random 32-byte `DOTDOT_TOKEN`), lets you pick **one or multiple voice assistants** (`dot`, `muse`, `modular`), and lets you accept default wake words (`"hey dot"`, `"hey muse"`) or set **custom wake words** for each assistant.
+The interactive wizard detects your LAN IP and Echo Dot mDNS hostname, creates `.env` (mode `0600` with a random 32-byte `DOTDOT_TOKEN`), lets you pick **one or multiple voice assistants** (`dot`, `muse`, `modular`, `t3`), and lets you accept default wake words (`"hey dot"`, `"hey muse"`) or set **custom wake words** for each assistant.
 
 You can also script it non-interactively:
 
@@ -112,6 +112,7 @@ The first assistant handles the Action button. For several phrases on one assist
 
 - **ChatGPT Dot (`chatgpt-dot-call`):** Run `dotdot login` to open a visible Chrome window against `.chromium-profile/` and complete your one-time sign-in. Close the window once you land on your Dot page.
 - **Meta Muse (`muse-gadget-call`):** Follow the 3-minute one-time BLE pairing guide in **[docs/MUSE.md](docs/MUSE.md)** (no VM hosting or browser required).
+- [T3 Code (`t3-thread`)](docs/T3.md) uses a speech-to-text service and T3’s MCP endpoint. Say “Hey T3”, wait for cyan, then dictate one task. Each wake starts a new supervised thread in your selected project.
 - **Modular API Pipeline (`modular-pipeline`):** Point `stt_base_url`, `llm_base_url`, and `tts_base_url` in `config.local.toml` at your OpenAI-compatible endpoints (e.g. Faster-Whisper, Ollama/llama.cpp, Kokoro/Piper). See [`config.example.toml`](config.example.toml).
 
 ### 4. Run diagnostics
@@ -206,6 +207,7 @@ No audio leaves the Echo Dot while listening for wake words. See **[docs/WAKEWOR
 | Command | Description |
 | :--- | :--- |
 | `dotdot init [--assistants dot,muse] [--wake-word dot="hey jarvis"] [--non-interactive]` | Interactive/scriptable setup creating `config.local.toml`, custom wake-word routes, and `.env` |
+| `dotdot t3 login --url <MCP-URL>` | Authorize the bridge and choose a [T3 Code project](docs/T3.md) |
 | `dotdot login` | Launch visible Chrome/Chromium against `.chromium-profile/` for one-time ChatGPT Dot login |
 | `dotdot doctor [--check-selectors] [--check-ssh]` | Check local prerequisites, PipeWire, Chrome profile, Muse Gadget pairing, SSH connectivity, and optional CDP selectors |
 | `dotdot deploy [--dry-run]` | Ship the `aarch64-musl` binary, satellite config, OpenRC service, and optional wake-word files to the Echo Dot |

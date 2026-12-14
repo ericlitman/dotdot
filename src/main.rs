@@ -42,12 +42,17 @@ enum Commands {
         /// Accept detected defaults without prompting.
         #[arg(long)]
         non_interactive: bool,
-        /// Comma-separated voice assistants to enable (e.g. `dot`, `muse`, `dot,muse`, `modular`).
+        /// Comma-separated voice assistants to enable (e.g. `dot`, `muse`, `dot,muse`, `dot,t3`, `modular`).
         #[arg(long)]
         assistants: Option<String>,
         /// Custom wake-word mappings (`backend=phrase`, repeatable, e.g. `--wake-word dot="hey jarvis" --wake-word muse="hey muse"`).
         #[arg(long = "wake-word")]
         wake_words: Vec<String>,
+    },
+    /// Set up the T3 Code connection on the bridge.
+    T3 {
+        #[command(subcommand)]
+        command: T3Command,
     },
     /// Open visible Chrome for one-time ChatGPT Dot sign-in.
     Login {
@@ -127,6 +132,24 @@ enum SatelliteCommands {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum T3Command {
+    /// Authorize dotdot and select the project for voice tasks.
+    Login {
+        #[arg(long, default_value = "config.local.toml")]
+        config: PathBuf,
+        /// T3 Code MCP URL from Sharing & access. Reuses the saved URL if omitted.
+        #[arg(long)]
+        url: Option<String>,
+        /// Exact project ID. Omit to select from a list.
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Port on 127.0.0.1 for the browser callback.
+        #[arg(long, default_value_t = 47831)]
+        callback_port: u16,
+    },
+}
+
 fn init_logging(verbose: bool, log_file: Option<&Path>) -> Result<()> {
     let filter = if verbose {
         EnvFilter::new("debug")
@@ -134,6 +157,8 @@ fn init_logging(verbose: bool, log_file: Option<&Path>) -> Result<()> {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
     };
 
+    // MCP traces can contain private messages and authorization data.
+    let filter = filter.add_directive("rmcp=off".parse()?);
     if let Some(path) = log_file {
         let file = OpenOptions::new()
             .create(true)
@@ -195,6 +220,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::T3 {
+            command:
+                T3Command::Login {
+                    config,
+                    url,
+                    project_id,
+                    callback_port,
+                },
+        } => {
+            dotdot_bridge::backends::t3_mcp::login(&config, url, project_id, callback_port).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Login { config } => {
             let cfg = AppConfig::load(&config)?;
             let active = cfg.bridge.active_backends();
@@ -205,6 +242,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     "`muse-gadget-call` uses paired Muse Gadget SDK credentials in {} (no Chrome login needed); see docs/MUSE.md to pair via `musegadget pair`",
                     cfg.resolve_muse_gadget_state_dir().display()
                 );
+            } else if active.contains(&BackendKind::T3Thread) {
+                anyhow::bail!("Use `dotdot t3 login` for T3 Code (see docs/T3.md)");
             } else {
                 anyhow::bail!("`modular-pipeline` does not require browser login");
             }

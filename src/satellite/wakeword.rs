@@ -1308,8 +1308,16 @@ AY 17
 ▁A 18
 ▁AB 19
 BC 20
+▁TEE 21
+▁THREE 22
 ";
         let vocab = BpeVocab::from_str_contents(tokens_txt);
+
+        let t3 = crate::config::BackendKind::T3Thread.default_wake_word();
+        assert_eq!(
+            tokenize_keywords_phrase(t3, &vocab).unwrap(),
+            "▁HE Y ▁TEE ▁THREE @hey_t3\n"
+        );
 
         // Natural English phrases -> exact BPE tokenization with @label suffixes.
         let out = tokenize_keywords_phrase("hey dot, okay dot", &vocab).unwrap();

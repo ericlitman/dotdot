@@ -88,3 +88,9 @@ If you discover a security vulnerability in `dotdot`, please report it privately
 Please do **not** open a public GitHub issue for suspected security vulnerabilities.
 
 Include as much detail as possible (affected component, reproduction steps, and potential impact). `dotdot` is a volunteer-maintained open-source project, so reports are triaged and addressed on a **best-effort basis** with no guaranteed response SLA.
+
+## Optional T3 Code access
+
+Anyone within earshot can start work. The transcription service receives the recorded utterance. T3 retains its text as the first message of a supervised thread and may use the project checkout. A T3 grant covers the environment, including other projects. The project restriction is local to dotdot. Consider a separate environment and review T3 permission requests before approving them.
+
+Keep the OAuth grant in the bridge user's private configuration directory. Never copy it to the Dot or place it in the bridge WebSocket token. See [T3 setup](T3.md) for renewal, revocation and cancellation limits.
