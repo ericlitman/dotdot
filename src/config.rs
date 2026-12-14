@@ -349,7 +349,15 @@ impl Default for MuseGadgetCallConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct T3Config {
+    pub mcp_url: String,
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct BackendsConfig {
+    pub t3_thread: T3Config,
     pub chatgpt_dot_call: ChatGptDotCallConfig,
     pub muse_gadget_call: MuseGadgetCallConfig,
     pub modular_pipeline: ModularPipelineConfig,

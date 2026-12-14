@@ -49,6 +49,11 @@ enum Commands {
         #[arg(long = "wake-word")]
         wake_words: Vec<String>,
     },
+    /// Set up the T3 Code connection on the bridge.
+    T3 {
+        #[command(subcommand)]
+        command: T3Command,
+    },
     /// Open visible Chrome for one-time ChatGPT Dot sign-in.
     Login {
         #[arg(long, default_value = "config.local.toml")]
@@ -127,6 +132,24 @@ enum SatelliteCommands {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum T3Command {
+    /// Authorize dotdot and select the project for voice tasks.
+    Login {
+        #[arg(long, default_value = "config.local.toml")]
+        config: PathBuf,
+        /// T3 Code MCP URL from Sharing & access. Reuses the saved URL if omitted.
+        #[arg(long)]
+        url: Option<String>,
+        /// Exact project ID. Omit to select from a list.
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Port on 127.0.0.1 for the browser callback.
+        #[arg(long, default_value_t = 47831)]
+        callback_port: u16,
+    },
+}
+
 fn init_logging(verbose: bool, log_file: Option<&Path>) -> Result<()> {
     let filter = if verbose {
         EnvFilter::new("debug")
@@ -134,6 +157,8 @@ fn init_logging(verbose: bool, log_file: Option<&Path>) -> Result<()> {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
     };
 
+    // MCP traces can contain private messages and authorization data.
+    let filter = filter.add_directive("rmcp=off".parse()?);
     if let Some(path) = log_file {
         let file = OpenOptions::new()
             .create(true)
@@ -193,6 +218,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     wake_words,
                 },
             )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::T3 {
+            command:
+                T3Command::Login {
+                    config,
+                    url,
+                    project_id,
+                    callback_port,
+                },
+        } => {
+            dotdot_bridge::backends::t3_mcp::login(&config, url, project_id, callback_port).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Login { config } => {

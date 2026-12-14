@@ -2,6 +2,7 @@ pub mod browser_call;
 pub mod chatgpt_dot;
 pub mod modular;
 pub mod muse_gadget;
+pub mod t3_mcp;
 
 use std::collections::HashMap;
 use std::future::Future;
