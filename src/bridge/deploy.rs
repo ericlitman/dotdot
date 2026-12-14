@@ -674,7 +674,10 @@ mod tests {
         cfg.satellite.enable_wake_word = true;
         cfg.satellite.wake_word_phrase = "hey dot".to_string();
 
+        cfg.backends.t3_thread.project_id = "bridge-private".into();
+        cfg.backends.t3_thread.mcp_url = "https://bridge-private.example/mcp".into();
         let rendered = render_satellite_toml(&cfg).unwrap();
+        assert!(!rendered.contains("bridge-private"));
         assert!(rendered.contains("[satellite]"));
         assert!(!rendered.contains("[bridge]"));
         assert!(!rendered.contains("[backends"));

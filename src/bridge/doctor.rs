@@ -197,6 +197,38 @@ pub async fn run_doctor(
     }
 
     let active = config.bridge.active_backends();
+    if active.contains(&BackendKind::T3Thread) {
+        let mp = &config.backends.modular_pipeline;
+        let valid = url::Url::parse(&mp.stt_base_url)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+            && !mp.stt_model.trim().is_empty();
+        let key = if resolve_optional_secret(&mp.stt_api_key_env, dotenv_path).is_some() {
+            "SET"
+        } else {
+            "UNSET"
+        };
+        if valid {
+            report.push(
+                "t3-stt",
+                CheckStatus::Ok,
+                format!("Speech endpoint configured (key {key}, no audio sent)"),
+            );
+        } else {
+            report.push(
+                "t3-stt",
+                CheckStatus::Fail,
+                "Check stt_base_url and stt_model in backends.modular_pipeline",
+            );
+        }
+        match crate::backends::t3_mcp::check(&config.backends.t3_thread).await {
+            Ok(summary) => report.push("t3-mcp", CheckStatus::Ok, summary),
+            Err(e) => report.push(
+                "t3-mcp",
+                CheckStatus::Fail,
+                format!("{e}. Check T3 settings and run dotdot t3 login"),
+            ),
+        }
+    }
     let uses_dot = active.contains(&BackendKind::ChatgptDotCall);
     let needs_browser_audio = uses_dot;
 

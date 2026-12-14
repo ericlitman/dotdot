@@ -231,3 +231,9 @@ If everything reports OK, say **"Hey Dot"** — the LED ring should spin blue an
 - **No triggers when speaking `"Hey Dot"`:**
   - Check that hardware mute is off (`/run/biscuit-audio/muted` should not be muted; ring should not be red).
   - Temporarily lower `wake_word_threshold` to `0.15` or raise `wake_word_score` to `2.0`, restart `dotdot-satellite`, and inspect `/tmp/dotdot-satellite.log`.
+
+## Hey T3
+
+Run `dotdot init --non-interactive --assistants t3` to enable the spoken phrase “Hey T3”. The default spelling `hey tee three @hey_t3` gives the English model pronounceable words and routes the result as `hey_t3`. The pinned vocabulary tokenizes it as `▁HE Y ▁T E E ▁THREE @hey_t3`. To try another pronunciation, use `dotdot init --non-interactive --wake-word 't3=hey t three @hey_t3'` after enabling T3. Keep the label when adjusting the phrase.
+
+Follow the [T3 setup guide](T3.md) before testing. With a test project, try three wakes followed by short tasks, waiting for idle each time. Check for exactly three threads. Also try “Hey Siri” and “Hey TV” three times each and check that neither launches a task. If either wakes the device, raise the threshold or choose a more distinctive phrase.

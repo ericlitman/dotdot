@@ -113,3 +113,38 @@ async fn readonly_or_invalid_state_never_persist() {
         assert!(server.calls.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn doctor_checks_routed_project_after_restart_without_submitting() {
+    let (dir, server, out) = sign_in("ok").await;
+    assert!(out.status.success());
+    let path = dir.path().join("config.toml");
+    let mut cfg = dotdot_bridge::config::AppConfig::load(&path).unwrap();
+    use dotdot_bridge::config::BackendKind;
+    cfg.bridge.backend = BackendKind::ModularPipeline;
+    cfg.bridge
+        .routes
+        .insert("hey_t3".into(), BackendKind::T3Thread);
+    for changed in [false, true] {
+        if changed {
+            cfg.backends.t3_thread.mcp_url = format!("{}/mcp", common::Fake::start().await.base);
+        }
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_dotdot"))
+            .args(["doctor", "--config"])
+            .arg(&path)
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("DOTDOT_TOKEN", "dummy-voice-token")
+            .output()
+            .await
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(!report.contains("fake-grant") && !report.contains("dummy-voice-token"));
+        assert!(report.contains("t3-mcp"), "{report}");
+        assert_eq!(report.contains("Project second"), !changed, "{report}");
+        assert_eq!(output.status.success(), !changed, "{report}");
+    }
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3]["name"], "t3_project_read");
+}

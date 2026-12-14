@@ -42,7 +42,7 @@ enum Commands {
         /// Accept detected defaults without prompting.
         #[arg(long)]
         non_interactive: bool,
-        /// Comma-separated voice assistants to enable (e.g. `dot`, `muse`, `dot,muse`, `modular`).
+        /// Comma-separated voice assistants to enable (e.g. `dot`, `muse`, `dot,muse`, `dot,t3`, `modular`).
         #[arg(long)]
         assistants: Option<String>,
         /// Custom wake-word mappings (`backend=phrase`, repeatable, e.g. `--wake-word dot="hey jarvis" --wake-word muse="hey muse"`).
@@ -242,6 +242,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     "`muse-gadget-call` uses paired Muse Gadget SDK credentials in {} (no Chrome login needed); see docs/MUSE.md to pair via `musegadget pair`",
                     cfg.resolve_muse_gadget_state_dir().display()
                 );
+            } else if active.contains(&BackendKind::T3Thread) {
+                anyhow::bail!("Use `dotdot t3 login` for T3 Code (see docs/T3.md)");
             } else {
                 anyhow::bail!("`modular-pipeline` does not require browser login");
             }
