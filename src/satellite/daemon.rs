@@ -400,7 +400,7 @@ impl SatelliteDaemon {
                                 Ok(ControlMessage::Pong { .. }) => {}
                                 Ok(ControlMessage::Error { code, message }) => {
                                     warn!(%code, %message, "Bridge reported error");
-                                    if !is_muted.load(Ordering::Acquire) {
+                                    if code != "t3_error" && !is_muted.load(Ordering::Acquire) {
                                         let _ = ring.set_state(SessionState::Error);
                                     }
                                 }
@@ -468,9 +468,14 @@ fn update_session_state(
     // Do not overwrite Nura's hardware red mute LED while muted.
     if !is_muted.load(Ordering::Acquire) {
         let _ = ring.set_state(next);
+        // Clear thinking/listening before the finite error animation starts.
+        if next == SessionState::Idle && reason == Some("t3_error") {
+            let _ = ring.set_state(SessionState::Error);
+        }
     }
 
-    if active {
+    // Keep the wake detector busy, but revoke capture (including on unmute).
+    if active && reason != Some("t3_processing") {
         // Privacy invariant: only permit opening `call.sock` if a local Action button or
         // on-device wake word armed this call (or the call is already locally authorized).
         let locally_authorized = local_call_started_at.is_some()
@@ -651,4 +656,35 @@ fn spawn_uplink_capture(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn processing_revokes_capture_without_rearming_wake_detection() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let mut capture = Some(tokio::spawn(std::future::pending::<()>()));
+        let mut started = Some(Instant::now());
+        let mut armed = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
+        let mut current = SessionState::Listening;
+        update_session_state(
+            &mut current,
+            SessionState::Connecting,
+            Some("t3_processing"),
+            &mut armed,
+            &mut started,
+            &Arc::new(AtomicBool::new(false)),
+            &busy,
+            &RingController::new("/nonexistent/dotdot-test"),
+            &mpsc::channel(1).0,
+            &mut capture,
+            "",
+            640,
+            &mpsc::channel(1).0,
+        );
+        assert!(busy.load(Ordering::Acquire));
+        assert!(capture.is_none() && started.is_none() && armed.is_none());
+    }
 }

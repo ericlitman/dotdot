@@ -80,11 +80,11 @@ fn read_grant(cfg: &T3Config) -> Result<Grant> {
     let url = endpoint(&cfg.mcp_url)?;
     let grant: Grant = serde_json::from_slice(&fs::read(grant_path()?).context(LOGIN)?)
         .map_err(|_| anyhow!(LOGIN))?;
+    ensure!(grant.expires_at > now()?, "T3 sign-in expired. {LOGIN}");
     ensure!(
         grant.resource == url.as_str()
             && !cfg.project_id.trim().is_empty()
             && grant.project_id == cfg.project_id
-            && grant.expires_at > now()?
             && !grant.access_token.is_empty(),
         LOGIN
     );
@@ -103,7 +103,9 @@ async fn authorize(url: &Url, port: u16) -> Result<Grant> {
     let redirect = format!("http://{}/callback", listener.local_addr()?);
     let mut manager = AuthorizationManager::new_allowing_private_addresses(url.clone())
         .await
-        .map_err(|_| anyhow!("Could not initialize T3 authorization"))?;
+        .map_err(|_| {
+            anyhow!("Could not initialize T3 authorization. Check the system CA certificates")
+        })?;
     let metadata = manager
         .resolve_metadata()
         .await
@@ -286,6 +288,10 @@ async fn choose(client: &Client) -> Result<String> {
 pub async fn login(path: &Path, raw: Option<String>, id: Option<String>, port: u16) -> Result<()> {
     let cfg = AppConfig::load(path)?;
     let url = endpoint(raw.as_deref().unwrap_or(&cfg.backends.t3_thread.mcp_url))?;
+    ensure!(
+        id.as_ref().is_none_or(|id| !id.trim().is_empty()),
+        "Expected a T3 project ID"
+    );
     let mut grant = timeout(Duration::from_secs(300), authorize(&url, port))
         .await
         .context("T3 login timed out")??;
@@ -308,7 +314,11 @@ pub async fn check(cfg: &T3Config) -> Result<String> {
     let grant = read_grant(cfg)?;
     timeout(TIMEOUT, async {
         let client = connect(&grant).await?;
-        verify(&client, &grant.project_id).await
+        let mut info = verify(&client, &grant.project_id).await?;
+        if grant.expires_at.saturating_sub(now()?) < 3 * 86400 {
+            info.push_str(". Sign-in expires within three days. Run dotdot t3 login");
+        }
+        Ok(info)
     })
     .await?
 }
@@ -365,7 +375,7 @@ pub(super) async fn launch(
         .await
         .context("T3 reply timed out. Check T3 before repeating")?
         .context("Check T3 before repeating")?;
-    let id = receipt(&result, &cfg.project_id)?;
+    let id = receipt(&result, &cfg.project_id).context("Check T3 before repeating")?;
     tracing::info!(thread_id = id, "T3 accepted voice task");
     Ok(())
 }

@@ -34,6 +34,7 @@ pub enum BackendKind {
     ChatgptDotCall,
     MuseGadgetCall,
     ModularPipeline,
+    T3Thread,
 }
 
 impl BackendKind {
@@ -43,6 +44,7 @@ impl BackendKind {
             Self::ChatgptDotCall,
             Self::MuseGadgetCall,
             Self::ModularPipeline,
+            Self::T3Thread,
         ]
     }
 
@@ -51,6 +53,7 @@ impl BackendKind {
             Self::ChatgptDotCall => "chatgpt-dot-call",
             Self::MuseGadgetCall => "muse-gadget-call",
             Self::ModularPipeline => "modular-pipeline",
+            Self::T3Thread => "t3-thread",
         }
     }
 
@@ -60,6 +63,7 @@ impl BackendKind {
             Self::ChatgptDotCall => "dot",
             Self::MuseGadgetCall => "muse",
             Self::ModularPipeline => "modular",
+            Self::T3Thread => "t3",
         }
     }
 
@@ -69,6 +73,7 @@ impl BackendKind {
             Self::ChatgptDotCall => "ChatGPT Dot",
             Self::MuseGadgetCall => "Meta Muse",
             Self::ModularPipeline => "Modular API Pipeline",
+            Self::T3Thread => "T3 Code",
         }
     }
 
@@ -78,6 +83,7 @@ impl BackendKind {
             Self::ChatgptDotCall => "hey dot",
             Self::MuseGadgetCall => "hey muse",
             Self::ModularPipeline => "hey assistant",
+            Self::T3Thread => "hey tee three @hey_t3",
         }
     }
 
@@ -89,6 +95,7 @@ impl BackendKind {
             "muse-gadget-call" | "muse_gadget_call" | "muse-api" | "muse" => {
                 Some(Self::MuseGadgetCall)
             }
+            "t3" | "t3-thread" | "t3_thread" => Some(Self::T3Thread),
             "modular-pipeline" | "modular_pipeline" | "modular" => Some(Self::ModularPipeline),
             _ => None,
         }
@@ -119,7 +126,7 @@ pub struct BridgeConfig {
     pub auth_token_env: String,
     pub backend: BackendKind,
     /// Optional wake-word label -> backend route overrides (e.g. `hey_dot = "chatgpt-dot-call"`,
-    /// `hey_muse = "muse-gadget-call"`). Unmatched triggers and Action button presses use `backend`.
+    /// `hey_muse = "muse-gadget-call"`). The Action button uses `backend`. T3 wake triggers require an explicit route.
     pub routes: HashMap<String, BackendKind>,
     pub idle_timeout_sec: u64,
     pub max_call_duration_sec: u64,
@@ -142,22 +149,19 @@ impl Default for BridgeConfig {
 impl BridgeConfig {
     /// Resolve which backend should handle a trigger with optional wake-word `keyword`.
     pub fn resolve_backend_for_keyword(&self, keyword: Option<&str>) -> BackendKind {
-        let Some(raw) = keyword else {
-            return self.backend;
-        };
-        let norm = normalize_route_key(raw);
+        self.routed_backend(keyword).unwrap_or(self.backend)
+    }
+
+    pub fn routed_backend(&self, keyword: Option<&str>) -> Option<BackendKind> {
+        let norm = normalize_route_key(keyword?);
         if norm.is_empty() {
-            return self.backend;
+            return None;
         }
-        if let Some(kind) = self.routes.get(&norm) {
-            return *kind;
-        }
-        for (k, kind) in &self.routes {
-            if normalize_route_key(k) == norm {
-                return *kind;
-            }
-        }
-        self.backend
+        self.routes.get(&norm).copied().or_else(|| {
+            self.routes
+                .iter()
+                .find_map(|(key, kind)| (normalize_route_key(key) == norm).then_some(*kind))
+        })
     }
 
     /// Return all unique backends referenced by `bridge.backend` and `bridge.routes`,

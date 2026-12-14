@@ -3,6 +3,7 @@ pub mod chatgpt_dot;
 pub mod modular;
 pub mod muse_gadget;
 pub mod t3_mcp;
+mod t3_thread;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,6 +29,11 @@ pub enum BackendError {
 
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
+    TaskProcessing(uuid::Uuid),
+    TaskFinished {
+        call_id: uuid::Uuid,
+        result: Result<(), String>,
+    },
     DownlinkPcm(Vec<u8>),
     State {
         state: SessionState,
@@ -46,6 +52,9 @@ pub trait VoiceBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>>;
+    fn start_call_with_id(&self, _id: uuid::Uuid) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.start_call()
+    }
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), BackendError>>;
@@ -62,6 +71,7 @@ pub fn create_backend_for_kind(
         BackendKind::MuseGadgetCall => {
             Arc::new(muse_gadget::MuseGadgetBackend::new(config, dotenv_path))
         }
+        BackendKind::T3Thread => Arc::new(t3_thread::T3Backend::new(config, dotenv_path)),
         BackendKind::ModularPipeline => {
             Arc::new(modular::ModularPipelineBackend::new(config, dotenv_path))
         }

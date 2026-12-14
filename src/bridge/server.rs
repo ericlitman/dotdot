@@ -14,12 +14,13 @@ use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::backends::{BackendError, BackendEvent, VoiceBackend};
 use crate::config::{AppConfig, BackendKind};
 use crate::protocol::{
     AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, PROTOCOL_VERSION, SessionState,
-    TriggerAction, compute_pcm16_rms,
+    TriggerAction, TriggerSource, compute_pcm16_rms,
 };
 
 const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
@@ -48,6 +49,7 @@ struct ActiveClient {
 }
 
 struct CallTracking {
+    call_id: Uuid,
     call_active: bool,
     active_backend: Option<BackendKind>,
     session_state: SessionState,
@@ -108,31 +110,67 @@ impl SharedState {
         }
     }
 
+    async fn is_current_client(&self, id: u64) -> bool {
+        self.active_client
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.id == id)
+    }
+
+    async fn sync_mute(&self, id: u64, muted: bool) -> bool {
+        let _guard = self.call_mutex.lock().await;
+        if !self.is_current_client(id).await {
+            return false;
+        }
+        if muted {
+            self.stop_task_locked("muted").await;
+        }
+        for backend in self.backends.values() {
+            if let Err(err) = backend.set_muted(muted).await {
+                warn!(%err, backend = backend.name(), "Failed to forward mute state");
+            }
+        }
+        true
+    }
+
     async fn touch_activity(&self) {
         let mut tracking = self.tracking.lock().await;
         tracking.last_activity_at = Instant::now();
     }
 
-    async fn start_call_locked(&self, source_label: &str, keyword: Option<&str>) {
-        let _guard = self.call_mutex.lock().await;
-        let requested_kind = self.config.bridge.resolve_backend_for_keyword(keyword);
-        let target_kind = if self.backends.contains_key(&requested_kind) {
-            requested_kind
-        } else {
-            self.default_backend_kind
-        };
+    async fn start_call_locked(&self, source: TriggerSource, keyword: Option<&str>) {
+        let route = self.config.bridge.routed_backend(keyword);
+        let target_kind = route.unwrap_or(self.default_backend_kind);
+        let unknown_wake = source == TriggerSource::WakeWord && route.is_none();
+        let stale_label = keyword
+            .is_some_and(|k| crate::config::normalize_route_key(k) == "hey_t3")
+            && route.is_none();
+        if !self.backends.contains_key(&target_kind)
+            || stale_label
+            || (unknown_wake && target_kind == BackendKind::T3Thread)
+        {
+            if !self.tracking.lock().await.call_active {
+                self.task_error("No matching assistant route. Check dotdot setup".into())
+                    .await;
+                self.send_idle("t3_error").await;
+            }
+            return;
+        }
         let backend = self.backend_for_kind(target_kind);
+        let call_id = Uuid::new_v4();
 
         {
             let mut tracking = self.tracking.lock().await;
             if tracking.call_active {
                 debug!(
-                    source = source_label,
+                    ?source,
                     keyword = keyword.unwrap_or(""),
                     "Call already active; ignoring start"
                 );
                 return;
             }
+            tracking.call_id = call_id;
             tracking.active_backend = Some(target_kind);
             tracking.session_state = SessionState::Connecting;
             tracking.last_activity_at = Instant::now();
@@ -144,7 +182,7 @@ impl SharedState {
         })
         .await;
 
-        match backend.start_call().await {
+        match backend.start_call_with_id(call_id).await {
             Ok(()) => {
                 let mut tracking = self.tracking.lock().await;
                 tracking.call_active = true;
@@ -154,8 +192,16 @@ impl SharedState {
                 if tracking.session_state == SessionState::Connecting {
                     tracking.session_state = SessionState::Listening;
                 }
+                drop(tracking);
+                if target_kind == BackendKind::T3Thread {
+                    self.send_control_to_active(ControlMessage::State {
+                        state: SessionState::Listening,
+                        reason: None,
+                    })
+                    .await;
+                }
                 info!(
-                    source = source_label,
+                    ?source,
                     keyword = keyword.unwrap_or(""),
                     backend = backend.name(),
                     "Voice call started"
@@ -164,7 +210,7 @@ impl SharedState {
             Err(err) => {
                 warn!(
                     %err,
-                    source = source_label,
+                    ?source,
                     keyword = keyword.unwrap_or(""),
                     backend = backend.name(),
                     "Failed to start call"
@@ -181,6 +227,11 @@ impl SharedState {
                     tracking.call_started_at = None;
                     tracking.session_state = SessionState::Idle;
                 }
+                if target_kind == BackendKind::T3Thread {
+                    self.task_error(err.to_string()).await;
+                    self.send_idle("t3_error").await;
+                    return;
+                }
                 self.send_control_to_active(ControlMessage::Error {
                     code: code.to_string(),
                     message: err.to_string(),
@@ -195,8 +246,34 @@ impl SharedState {
         }
     }
 
+    async fn send_idle(&self, reason: &str) {
+        self.send_control_to_active(ControlMessage::State {
+            state: SessionState::Idle,
+            reason: Some(reason.into()),
+        })
+        .await;
+    }
+
+    async fn task_error(&self, message: String) {
+        warn!(%message, "Voice task failed");
+        self.send_control_to_active(ControlMessage::Error {
+            code: "t3_error".into(),
+            message,
+        })
+        .await;
+        self.send_control_to_active(ControlMessage::Earcon {
+            name: "pipeline_error".into(),
+        })
+        .await;
+    }
+
+    async fn stop_task_locked(&self, reason: &str) {
+        if self.tracking.lock().await.active_backend == Some(BackendKind::T3Thread) {
+            self.stop_call_locked(reason.into()).await;
+        }
+    }
+
     async fn stop_call_locked(&self, reason: String) {
-        let _guard = self.call_mutex.lock().await;
         let (was_active, active_kind) = {
             let tracking = self.tracking.lock().await;
             (
@@ -216,22 +293,32 @@ impl SharedState {
         tracking.active_backend = None;
         tracking.call_started_at = None;
         tracking.session_state = SessionState::Idle;
+        drop(tracking);
+        if active_kind == BackendKind::T3Thread {
+            self.send_idle(&reason).await;
+        }
         info!(%reason, backend = backend.name(), "Voice call stopped");
     }
 
     async fn handle_trigger(
         &self,
+        client_id: u64,
         action: TriggerAction,
-        source_label: &str,
+        source: TriggerSource,
         keyword: Option<&str>,
     ) {
+        let _guard = self.call_mutex.lock().await;
+        if !self.is_current_client(client_id).await {
+            return;
+        }
         let is_active = {
             let tracking = self.tracking.lock().await;
             tracking.call_active
         };
+        let source_label = format!("{source:?}").to_ascii_lowercase();
         match action {
             TriggerAction::Start => {
-                self.start_call_locked(source_label, keyword).await;
+                self.start_call_locked(source, keyword).await;
             }
             TriggerAction::Stop => {
                 self.stop_call_locked(format!("trigger_stop:{source_label}"))
@@ -242,7 +329,7 @@ impl SharedState {
                     self.stop_call_locked(format!("trigger_toggle:{source_label}"))
                         .await;
                 } else {
-                    self.start_call_locked(source_label, keyword).await;
+                    self.start_call_locked(source, keyword).await;
                 }
             }
         }
@@ -353,6 +440,7 @@ impl BridgeServer {
             backends: self.backends.clone(),
             call_mutex: Mutex::new(()),
             tracking: Mutex::new(CallTracking {
+                call_id: Uuid::nil(),
                 call_active: false,
                 active_backend: None,
                 session_state: SessionState::Idle,
@@ -369,6 +457,43 @@ impl BridgeServer {
             let mut downlink_seq: u32 = 0;
             while let Some((origin_kind, ev)) = tagged_rx.recv().await {
                 match ev {
+                    BackendEvent::TaskProcessing(call_id)
+                    | BackendEvent::TaskFinished { call_id, .. } => {
+                        let _guard = event_shared.call_mutex.lock().await;
+                        let mut tracking = event_shared.tracking.lock().await;
+                        if tracking.active_backend != Some(BackendKind::T3Thread)
+                            || tracking.call_id != call_id
+                        {
+                            continue;
+                        }
+                        if let BackendEvent::TaskFinished { result, .. } = ev {
+                            drop(tracking);
+                            let reason = match result {
+                                Ok(()) => {
+                                    event_shared
+                                        .send_control_to_active(ControlMessage::Earcon {
+                                            name: "stt_text".into(),
+                                        })
+                                        .await;
+                                    "t3_accepted"
+                                }
+                                Err(message) => {
+                                    event_shared.task_error(message).await;
+                                    "t3_error"
+                                }
+                            };
+                            event_shared.stop_call_locked(reason.into()).await;
+                        } else {
+                            tracking.session_state = SessionState::Connecting;
+                            drop(tracking);
+                            event_shared
+                                .send_control_to_active(ControlMessage::State {
+                                    state: SessionState::Connecting,
+                                    reason: Some("t3_processing".into()),
+                                })
+                                .await;
+                        }
+                    }
                     BackendEvent::DownlinkPcm(pcm) => {
                         let is_origin_active = {
                             let tracking = event_shared.tracking.lock().await;
@@ -436,6 +561,7 @@ impl BridgeServer {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tick.tick().await;
+                let _guard = watchdog_shared.call_mutex.lock().await;
                 let stop_reason = {
                     let tracking = watchdog_shared.tracking.lock().await;
                     if tracking.call_active {
@@ -485,6 +611,7 @@ impl BridgeServer {
         }
 
         watchdog_task.abort();
+        let _guard = shared.call_mutex.lock().await;
         shared.stop_call_locked("bridge_shutdown".to_string()).await;
         shared.active_client.lock().await.take();
         for backend in self.backends.values() {
@@ -536,6 +663,8 @@ async fn handle_connection(
 
     // Register as the single active satellite session (superseding any stale previous session).
     {
+        let _guard = shared.call_mutex.lock().await;
+        shared.stop_task_locked("satellite_replaced").await;
         let mut active = shared.active_client.lock().await;
         if let Some(prev) = active.replace(ActiveClient {
             id: client_id,
@@ -559,11 +688,7 @@ async fn handle_connection(
 
     while let Some(incoming) = ws_read.next().await {
         // Exit immediately if a newer satellite superseded this session.
-        let still_active = {
-            let active = shared.active_client.lock().await;
-            active.as_ref().is_some_and(|c| c.id == client_id)
-        };
-        if !still_active {
+        if !shared.is_current_client(client_id).await {
             break;
         }
 
@@ -583,10 +708,8 @@ async fn handle_connection(
                         muted,
                         "Satellite Hello received"
                     );
-                    for backend in shared.backends.values() {
-                        if let Err(err) = backend.set_muted(muted).await {
-                            warn!(%err, backend = backend.name(), "Failed to sync initial mute state");
-                        }
+                    if !shared.sync_mute(client_id, muted).await {
+                        break;
                     }
                     let session_state = shared.tracking.lock().await.session_state;
                     let welcome = ControlMessage::Welcome {
@@ -604,20 +727,30 @@ async fn handle_connection(
                     source,
                     keyword,
                 }) => {
-                    let source_label = format!("{source:?}").to_ascii_lowercase();
                     let shared_clone = Arc::clone(&shared);
-                    tokio::spawn(async move {
+                    let task = shared
+                        .config
+                        .bridge
+                        .resolve_backend_for_keyword(keyword.as_deref())
+                        == BackendKind::T3Thread
+                        || shared.tracking.lock().await.active_backend
+                            == Some(BackendKind::T3Thread);
+                    let trigger = async move {
                         shared_clone
-                            .handle_trigger(action, &source_label, keyword.as_deref())
+                            .handle_trigger(client_id, action, source, keyword.as_deref())
                             .await;
-                    });
+                    };
+                    // T3 starts locally. Keep its start, audio and stop frames in wire order.
+                    if task {
+                        trigger.await;
+                    } else {
+                        tokio::spawn(trigger);
+                    }
                 }
                 Ok(ControlMessage::Mute { muted }) => {
                     debug!(client_id, muted, "Forwarding mute update to backends");
-                    for backend in shared.backends.values() {
-                        if let Err(err) = backend.set_muted(muted).await {
-                            warn!(%err, backend = backend.name(), "Failed to forward mute state");
-                        }
+                    if !shared.sync_mute(client_id, muted).await {
+                        break;
                     }
                 }
                 Ok(ControlMessage::Ping { ts }) => {
@@ -654,6 +787,15 @@ async fn handle_connection(
                         tracking.active_backend
                     };
                     if let Some(kind) = active_kind {
+                        let _guard = if kind == BackendKind::T3Thread {
+                            let guard = shared.call_mutex.lock().await;
+                            if !shared.is_current_client(client_id).await {
+                                break;
+                            }
+                            Some(guard)
+                        } else {
+                            None
+                        };
                         let backend = shared.backend_for_kind(kind);
                         if let Err(err) = backend.send_uplink_pcm(frame.pcm).await {
                             debug!(
@@ -690,6 +832,7 @@ async fn handle_connection(
     writer_task.abort();
 
     // Only clear active session and stop active call if we were NOT superseded by a newer client.
+    let _guard = shared.call_mutex.lock().await;
     let was_active_client = {
         let mut active = shared.active_client.lock().await;
         if active.as_ref().is_some_and(|c| c.id == client_id) {
@@ -1029,6 +1172,10 @@ mod tests {
             .routes
             .insert("hey_muse".to_string(), BackendKind::MuseGadgetCall);
 
+        // A configured but missing backend must not fall back to the button default.
+        cfg.bridge
+            .routes
+            .insert("custom_task".into(), BackendKind::T3Thread);
         let dot_backend = Arc::new(FakeBackend::new());
         let muse_backend = Arc::new(FakeBackend::new());
         let mut backends: HashMap<BackendKind, Arc<dyn VoiceBackend>> = HashMap::new();
@@ -1056,6 +1203,35 @@ mod tests {
         );
         let (mut ws, _) = connect_async(req).await.unwrap();
 
+        for label in ["custom_task", "hey_t3"] {
+            let trigger = ControlMessage::Trigger {
+                action: TriggerAction::Start,
+                source: TriggerSource::WakeWord,
+                keyword: Some(label.into()),
+            };
+            ws.send(Message::Text(trigger.to_json().unwrap().into()))
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let event = ControlMessage::from_json(msg.to_text().unwrap()).unwrap();
+                assert!(matches!(
+                    event,
+                    ControlMessage::Error { .. }
+                        | ControlMessage::Earcon { .. }
+                        | ControlMessage::State {
+                            state: SessionState::Idle,
+                            ..
+                        }
+                ));
+            }
+            assert!(!dot_backend.call_active.load(AtomicOrdering::SeqCst));
+            assert!(!muse_backend.call_active.load(AtomicOrdering::SeqCst));
+        }
         // Trigger with keyword "hey_muse" -> activates Muse backend only.
         ws.send(Message::Text(
             ControlMessage::Trigger {
