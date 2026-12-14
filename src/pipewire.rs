@@ -181,7 +181,7 @@ impl PipeWireBus {
         self.playback_child = Some(pb);
 
         let monitor = format!("{}.monitor", self.cfg.spk_sink);
-        let mut cap = Command::new("pacat")
+        let cap = Command::new("pacat")
             .args([
                 "--record",
                 "-d",
@@ -196,12 +196,23 @@ impl PipeWireBus {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn()?;
-        let mut cap_stdout = cap.stdout.take().ok_or_else(|| PipeWireError::Command {
-            cmd: "pacat --record".into(),
-            detail: "stdout unavailable".into(),
-        })?;
+            .spawn();
+        let mut cap = match cap {
+            Ok(child) => child,
+            Err(err) => {
+                self.stop_streams().await;
+                return Err(err.into());
+            }
+        };
+        let stdout = cap.stdout.take();
         self.capture_child = Some(cap);
+        let Some(mut cap_stdout) = stdout else {
+            self.stop_streams().await;
+            return Err(PipeWireError::Command {
+                cmd: "pacat --record".into(),
+                detail: "stdout unavailable".into(),
+            });
+        };
 
         let frame_bytes = self.cfg.frame_bytes();
         let (tx, rx) = mpsc::channel::<Vec<u8>>(64);

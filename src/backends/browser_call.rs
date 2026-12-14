@@ -1,17 +1,25 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::backends::{BackendError, BackendEvent, BoxFuture, VoiceBackend};
-use crate::cdp::{CdpBrowser, ChromeLaunchOptions, find_chrome_binary};
+use crate::cdp::{CdpBrowser, CdpError, ChromeLaunchOptions, find_chrome_binary};
 use crate::config::{ChatGptDotSelectors, PipeWireConfig};
 use crate::pipewire::PipeWireBus;
 use crate::protocol::{SessionState, compute_pcm16_rms};
+
+impl From<CdpError> for BackendError {
+    fn from(err: CdpError) -> Self {
+        Self::Runtime(err.to_string())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SelectorProbeReport {
@@ -28,6 +36,8 @@ pub struct BrowserCallSpec {
     pub display_name: &'static str,
     pub auth_expired_message: &'static str,
     pub url: String,
+    pub idle_blocked_urls: Vec<String>,
+    pub require_prompt_commit: bool,
     pub profile_dir: PathBuf,
     pub headless: bool,
     pub executable_path: String,
@@ -45,6 +55,7 @@ struct Inner {
     downlink_task: Option<JoinHandle<()>>,
     monitor_task: Option<JoinHandle<()>>,
     call_active: bool,
+    needs_fresh_document: bool,
     muted: bool,
 }
 
@@ -69,6 +80,7 @@ impl BrowserCallBackend {
                 downlink_task: None,
                 monitor_task: None,
                 call_active: false,
+                needs_fresh_document: false,
                 muted: false,
             })),
             pipewire: Arc::new(Mutex::new(pipewire)),
@@ -102,7 +114,6 @@ impl BrowserCallBackend {
         text: &str,
     ) -> Result<(), BackendError> {
         let sels = &self.spec.selectors;
-        let runtime = |e: crate::cdp::CdpError| BackendError::Runtime(e.to_string());
         let local_time = browser
             .eval_json(
                 r#"(() => {
@@ -127,22 +138,96 @@ impl BrowserCallBackend {
             }
             _ => text.to_owned(),
         };
+        let prev_self_ids: Option<HashSet<String>> = if self.spec.require_prompt_commit {
+            let ids = browser.eval_json(
+                "Array.from(document.querySelectorAll('.message-row.self[data-message-id]'), row => row.dataset.messageId)"
+            ).await?;
+            Some(
+                serde_json::from_value(ids)
+                    .map_err(|err| BackendError::Runtime(err.to_string()))?,
+            )
+        } else {
+            None
+        };
         browser
             .wait_and_click_first(&sels.chat_input, Duration::from_secs(5))
-            .await
-            .map_err(runtime)?
+            .await?
             .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT chat input".into()))?;
-        browser.insert_text(&prompt).await.map_err(runtime)?;
+        browser.insert_text(&prompt).await?;
         browser
             .wait_and_click_first(&sels.chat_send, Duration::from_secs(5))
-            .await
-            .map_err(runtime)?
+            .await?
             .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT send button".into()))?;
-        info!(
-            chars = text.len(),
-            "Submitted opening message to ChatGPT Dot"
+        let Some(prev_self_ids) = prev_self_ids else {
+            info!(
+                chars = text.len(),
+                "Submitted opening message to ChatGPT Dot"
+            );
+            return Ok(());
+        };
+
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(5);
+        let script = format!(
+            r#"(() => {{
+                const previous = new Set({ids});
+                const normalize = text => text.replace(/\s+/g, ' ').trim();
+                const prompt = normalize({prompt});
+                const failed = '[data-status="failed"], [data-delivery-status="failed"], .message-error, button[aria-label*="retry" i], button[data-testid*="retry" i]';
+                let committed = false;
+                for (const row of document.querySelectorAll('.message-row.self[data-message-id]')) {{
+                    const id = row.dataset.messageId;
+                    if (previous.has(id)) continue;
+                    if (row.matches(failed) || row.querySelector(failed)
+                        || [...row.querySelectorAll('button')].some(b => /^retry$/i.test(b.innerText.trim()))) return 'failed';
+                    if (id.includes('~CalpicoMessage~Sentinel_') && normalize(row.innerText).includes(prompt)) committed = true;
+                }}
+                if (!committed) return 'waiting';
+                for (const selector of {inputs}) {{
+                    for (const input of document.querySelectorAll(selector)) {{
+                        const rect = input.getBoundingClientRect();
+                        if (!rect.width || !rect.height || !input.checkVisibility({{ opacityProperty: true, visibilityProperty: true }})) continue;
+                        const text = input.matches('textarea,input') ? input.value : input.textContent;
+                        return text.trim() === '' ? 'committed' : 'waiting';
+                    }}
+                }}
+                return 'waiting';
+            }})()"#,
+            ids = json!(prev_self_ids),
+            prompt = json!(prompt),
+            inputs = json!(sels.chat_input),
         );
-        Ok(())
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let status = browser.eval_json_with_timeout(&script, remaining).await;
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match status {
+                Ok(status) if status == "committed" => {
+                    info!(
+                        elapsed_ms = start.elapsed().as_millis(),
+                        "ChatGPT Dot persisted opening message"
+                    );
+                    return Ok(());
+                }
+                Ok(status) if status == "failed" => {
+                    return Err(BackendError::Runtime(
+                        "ChatGPT Dot failed to deliver opening message".into(),
+                    ));
+                }
+                Err(CdpError::Timeout(_)) => break,
+                Err(err) => return Err(err.into()),
+                _ => {}
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+            )
+            .await;
+        }
+        Err(BackendError::Runtime(
+            "Timed out waiting for ChatGPT Dot to persist opening message".into(),
+        ))
     }
 
     async fn ensure_browser_ready(
@@ -154,6 +239,7 @@ impl BrowserCallBackend {
             Some(b) => !b.is_alive(),
             None => true,
         };
+        let has_blocks = !spec.idle_blocked_urls.is_empty();
         if needs_launch {
             inner.browser.take();
             let binary = find_chrome_binary(&spec.executable_path)
@@ -167,27 +253,30 @@ impl BrowserCallBackend {
                 headless: spec.headless,
                 extra_env: browser_audio_env,
                 grant_mic_origin: origin,
-                start_url: Some(spec.url.clone()),
+                start_url: if has_blocks {
+                    None
+                } else {
+                    Some(spec.url.clone())
+                },
             };
-            let browser = CdpBrowser::launch(opts)
-                .await
-                .map_err(|e| BackendError::Runtime(e.to_string()))?;
+            let mut browser = CdpBrowser::launch(opts).await?;
+            if has_blocks {
+                browser.set_blocked_urls(&spec.idle_blocked_urls).await?;
+            }
             inner.browser = Some(browser);
+            inner.needs_fresh_document = false;
         }
 
         let browser = inner.browser.as_mut().expect("browser initialized");
-        let cur = browser
-            .current_url()
-            .await
-            .map_err(|e| BackendError::Runtime(e.to_string()))?;
+        if !needs_launch && !inner.call_active && has_blocks {
+            browser.set_blocked_urls(&spec.idle_blocked_urls).await?;
+        }
+        let cur = browser.current_url().await?;
         if (spec.is_auth_redirect)(&cur) {
             return Err(BackendError::Auth(spec.auth_expired_message.to_string()));
         }
         if !(spec.is_on_target_url)(&cur, &spec.url) {
-            browser
-                .navigate(&spec.url)
-                .await
-                .map_err(|e| BackendError::Runtime(e.to_string()))?;
+            browser.navigate(&spec.url).await?;
         }
         Ok(())
     }
@@ -200,22 +289,17 @@ impl BrowserCallBackend {
         let sels = &spec.selectors;
         let deadline = Instant::now() + timeout;
         loop {
-            let cur = browser
-                .current_url()
-                .await
-                .map_err(|e| BackendError::Runtime(e.to_string()))?;
+            let cur = browser.current_url().await?;
             if (spec.is_auth_redirect)(&cur) {
                 return Err(BackendError::Auth(spec.auth_expired_message.to_string()));
             }
             if browser
                 .find_visible_selector(&sels.call_button)
-                .await
-                .map_err(|e| BackendError::Runtime(e.to_string()))?
+                .await?
                 .is_some()
                 || browser
                     .find_visible_selector(&sels.active_call)
-                    .await
-                    .map_err(|e| BackendError::Runtime(e.to_string()))?
+                    .await?
                     .is_some()
             {
                 return Ok(());
@@ -228,6 +312,167 @@ impl BrowserCallBackend {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+    }
+
+    async fn replace_document_under_block(
+        browser: &mut CdpBrowser,
+        spec: &BrowserCallSpec,
+    ) -> Result<(), BackendError> {
+        browser.set_blocked_urls(&spec.idle_blocked_urls).await?;
+        let cur = browser.current_url().await?;
+        let prev_origin = browser.eval_json("performance.timeOrigin").await?;
+        if (spec.is_on_target_url)(&cur, &spec.url) {
+            browser.reload().await?;
+        } else {
+            browser.navigate(&spec.url).await?;
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match browser.eval_json("performance.timeOrigin").await {
+                    Ok(origin) if origin.is_number() && origin != prev_origin => return Ok(()),
+                    Err(CdpError::Protocol { message, .. })
+                        if message.contains("Execution context was destroyed") => {}
+                    Err(err) => return Err(err),
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| BackendError::Runtime("Timed out replacing browser document".into()))??;
+        Self::wait_for_ready_or_auth(browser, spec, Duration::from_secs(20)).await
+    }
+
+    async fn restore_idle_and_hang_up(&self, browser: &mut CdpBrowser) {
+        let _ = browser.set_blocked_urls(&self.spec.idle_blocked_urls).await;
+        let _ = browser
+            .wait_and_click_first(&self.spec.selectors.hangup_button, Duration::from_secs(2))
+            .await;
+    }
+
+    async fn start_browser_call(
+        &self,
+        browser: &mut CdpBrowser,
+        needs_fresh_document: &mut bool,
+        prompt: Option<&str>,
+    ) -> Result<(), BackendError> {
+        let spec = &self.spec;
+        let sels = &spec.selectors;
+        let has_blocks = !spec.idle_blocked_urls.is_empty();
+        Self::wait_for_ready_or_auth(browser, spec, Duration::from_secs(20)).await?;
+        if browser
+            .find_visible_selector(&sels.active_call)
+            .await?
+            .is_some()
+        {
+            if !has_blocks {
+                return Ok(());
+            }
+            *needs_fresh_document = true;
+            self.restore_idle_and_hang_up(browser).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Ok(Some(_)) = browser.find_visible_selector(&sels.active_call).await {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+        }
+        if *needs_fresh_document && has_blocks {
+            Self::replace_document_under_block(browser, spec).await?;
+            if browser
+                .find_visible_selector(&sels.active_call)
+                .await?
+                .is_some()
+            {
+                return Err(BackendError::Runtime(
+                    "ChatGPT Dot call still active after reload".into(),
+                ));
+            }
+            *needs_fresh_document = false;
+        }
+        if let Some(text) = prompt.map(str::trim).filter(|t| !t.is_empty()) {
+            self.submit_prompt(browser, text).await?;
+        }
+        let control = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(control) = browser
+                    .find_visible_start_control(&sels.call_button, &sels.active_call)
+                    .await?
+                {
+                    return Ok::<_, CdpError>(control);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            BackendError::Runtime(format!(
+                "Could not locate visible {} Start call button",
+                spec.display_name
+            ))
+        })??;
+
+        let recheck = async {
+            if has_blocks {
+                *needs_fresh_document = true;
+                browser.set_blocked_urls(&[]).await?;
+            }
+            let current = browser
+                .find_visible_start_control(&sels.call_button, &sels.active_call)
+                .await?;
+            if current.as_ref() != Some(&control) {
+                return Err(BackendError::Runtime(format!(
+                    "{} Start call control changed",
+                    spec.display_name
+                )));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = recheck {
+            let _ = browser.set_blocked_urls(&spec.idle_blocked_urls).await;
+            return Err(err);
+        }
+
+        let (sel, x, y) = control;
+        let started = async {
+            browser.click_at(x, y).await?;
+            info!(
+                backend = spec.backend_name,
+                selector = %sel,
+                "Clicked {} Start call",
+                spec.display_name
+            );
+            let active = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Some((sel, _, _)) =
+                        browser.find_visible_selector(&sels.active_call).await?
+                    {
+                        return Ok::<_, CdpError>(sel);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .map_err(|_| {
+                BackendError::Runtime(format!(
+                    "Timed out waiting for active {} call",
+                    spec.display_name
+                ))
+            })??;
+            info!(
+                backend = spec.backend_name,
+                selector = %active,
+                "{} call is live",
+                spec.display_name
+            );
+            Ok(())
+        }
+        .await;
+        if started.is_err() {
+            self.restore_idle_and_hang_up(browser).await;
+        }
+        started
     }
 }
 
@@ -284,72 +529,22 @@ impl VoiceBackend for BrowserCallBackend {
             }
 
             Self::ensure_browser_ready(&self.spec, &mut inner, audio_env).await?;
-            let sels = self.spec.selectors.clone();
-            {
-                let browser = inner.browser.as_mut().expect("browser ready");
-                Self::wait_for_ready_or_auth(browser, &self.spec, Duration::from_secs(20)).await?;
+            let Inner {
+                browser,
+                needs_fresh_document,
+                ..
+            } = &mut *inner;
+            let browser = browser.as_mut().expect("browser ready");
+            self.start_browser_call(browser, needs_fresh_document, prompt.as_deref())
+                .await?;
 
-                let already_active = browser
-                    .find_visible_selector(&sels.active_call)
-                    .await
-                    .map_err(|e| BackendError::Runtime(e.to_string()))?
-                    .is_some();
-                if !already_active {
-                    if let Some(text) = prompt.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                        self.submit_prompt(browser, text).await?;
-                    }
-                    let matched = browser
-                        .wait_and_click_first(&sels.call_button, Duration::from_secs(10))
-                        .await
-                        .map_err(|e| BackendError::Runtime(e.to_string()))?;
-                    match matched {
-                        Some(sel) => info!(
-                            backend = self.spec.backend_name,
-                            selector = %sel,
-                            "Clicked {} Start call",
-                            self.spec.display_name
-                        ),
-                        None => {
-                            return Err(BackendError::Runtime(format!(
-                                "Could not locate visible {} Start call button",
-                                self.spec.display_name
-                            )));
-                        }
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(15);
-                    loop {
-                        if let Some((sel, _, _)) = browser
-                            .find_visible_selector(&sels.active_call)
-                            .await
-                            .map_err(|e| BackendError::Runtime(e.to_string()))?
-                        {
-                            info!(
-                                backend = self.spec.backend_name,
-                                selector = %sel,
-                                "{} call is live",
-                                self.spec.display_name
-                            );
-                            break;
-                        }
-                        if Instant::now() >= deadline {
-                            let _ = browser
-                                .wait_and_click_first(&sels.hangup_button, Duration::from_secs(2))
-                                .await;
-                            return Err(BackendError::Runtime(format!(
-                                "Timed out waiting for active {} call",
-                                self.spec.display_name
-                            )));
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
+            let streams = self.pipewire.lock().await.start_streams().await;
+            let mut downlink_rx = match streams {
+                Ok(rx) => rx,
+                Err(err) => {
+                    self.restore_idle_and_hang_up(browser).await;
+                    return Err(BackendError::Runtime(err.to_string()));
                 }
-            }
-
-            let mut downlink_rx = {
-                let mut pw = self.pipewire.lock().await;
-                pw.start_streams()
-                    .await
-                    .map_err(|e| BackendError::Runtime(e.to_string()))?
             };
 
             let events_tx = inner.events.clone();
@@ -424,6 +619,7 @@ impl VoiceBackend for BrowserCallBackend {
             let monitor_flag = Arc::clone(&self.call_active_flag);
             let active_sels = self.spec.selectors.active_call.clone();
             let idle_sels = self.spec.selectors.call_button.clone();
+            let idle_blocked_urls = self.spec.idle_blocked_urls.clone();
             let backend_name = self.spec.backend_name;
             let display_name = self.spec.display_name;
             inner.monitor_task = Some(tokio::spawn(async move {
@@ -453,6 +649,9 @@ impl VoiceBackend for BrowserCallBackend {
                         if !idle || !saw_idle {
                             saw_idle = idle;
                             continue;
+                        }
+                        if !idle_blocked_urls.is_empty() {
+                            let _ = browser.set_blocked_urls(&idle_blocked_urls).await;
                         }
                     }
                     info!(
@@ -504,6 +703,9 @@ impl VoiceBackend for BrowserCallBackend {
             if let Some(browser) = inner.browser.as_mut()
                 && browser.is_alive()
             {
+                if !self.spec.idle_blocked_urls.is_empty() {
+                    let _ = browser.set_blocked_urls(&self.spec.idle_blocked_urls).await;
+                }
                 let hangup = &self.spec.selectors.hangup_button;
                 match browser
                     .wait_and_click_first(hangup, Duration::from_secs(4))
@@ -664,23 +866,28 @@ pub async fn probe_browser_selectors(
         .ok()
         .map(|u| u.origin().ascii_serialization());
 
+    let has_blocks = !spec.idle_blocked_urls.is_empty();
     let mut browser = CdpBrowser::launch(ChromeLaunchOptions {
         executable_path: binary,
         profile_dir,
         headless: true,
         extra_env: Default::default(),
         grant_mic_origin: origin,
-        start_url: Some(spec.url.clone()),
+        start_url: if has_blocks {
+            None
+        } else {
+            Some(spec.url.clone())
+        },
     })
-    .await
-    .map_err(|e| BackendError::Runtime(e.to_string()))?;
+    .await?;
+    if has_blocks {
+        browser.set_blocked_urls(&spec.idle_blocked_urls).await?;
+        browser.navigate(&spec.url).await?;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let report = loop {
-        let url = browser
-            .current_url()
-            .await
-            .map_err(|e| BackendError::Runtime(e.to_string()))?;
+        let url = browser.current_url().await?;
         if (spec.is_auth_redirect)(&url) {
             break SelectorProbeReport {
                 url,
@@ -691,13 +898,11 @@ pub async fn probe_browser_selectors(
         }
         let call_hit = browser
             .find_visible_selector(&spec.selectors.call_button)
-            .await
-            .map_err(|e| BackendError::Runtime(e.to_string()))?
+            .await?
             .map(|(s, _, _)| s);
         let active_hit = browser
             .find_visible_selector(&spec.selectors.active_call)
-            .await
-            .map_err(|e| BackendError::Runtime(e.to_string()))?
+            .await?
             .map(|(s, _, _)| s);
         if call_hit.is_some() || active_hit.is_some() || Instant::now() >= deadline {
             break SelectorProbeReport {

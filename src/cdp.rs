@@ -1,14 +1,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
@@ -94,12 +98,98 @@ pub struct ChromeLaunchOptions {
     pub start_url: Option<String>,
 }
 
+type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct PendingCall {
+    id: u64,
+    method: String,
+    response: oneshot::Sender<Result<Value, CdpError>>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    pending: Option<PendingCall>,
+    closed: Option<String>,
+    session_id: String,
+}
+
+impl PendingState {
+    fn close(&mut self, reason: String) {
+        if let Some(call) = self.pending.take() {
+            let _ = call.response.send(Err(CdpError::Transport(reason.clone())));
+        }
+        self.closed = Some(reason);
+    }
+}
+
+struct PendingGuard<'a>(&'a StdMutex<PendingState>);
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().pending.take();
+    }
+}
+
+async fn read_responses(mut reader: SplitStream<CdpSocket>, state: Arc<StdMutex<PendingState>>) {
+    let reason = loop {
+        let text = match reader.next().await {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Close(_))) | None => break "CDP stream closed".into(),
+            Some(Err(err)) => break format!("CDP receive failed: {err}"),
+            _ => continue,
+        };
+        let Ok(mut message) = serde_json::from_str::<Value>(&text) else {
+            break "Invalid CDP JSON".into();
+        };
+        if let Some(id) = message["id"].as_u64() {
+            if message.get("result").is_none() && message.get("error").is_none() {
+                break "Missing CDP result".into();
+            }
+            let mut state = state.lock().unwrap();
+            let Some(call) = state.pending.take_if(|call| call.id == id) else {
+                continue;
+            };
+            let result = if let Some(error) = message.get("error") {
+                Err(CdpError::Protocol {
+                    method: call.method,
+                    message: error.to_string(),
+                })
+            } else {
+                let result = message["result"].take();
+                if call.method == "Target.attachToTarget"
+                    && let Some(session_id) = result["sessionId"].as_str()
+                {
+                    state.session_id = session_id.to_owned();
+                }
+                Ok(result)
+            };
+            let _ = call.response.send(result);
+        } else if message["method"] == "Target.detachedFromTarget" {
+            let mut state = state.lock().unwrap();
+            if message["params"]["sessionId"] == state.session_id {
+                state.close("CDP page session detached".into());
+                return;
+            }
+        } else if !message["method"].is_string() {
+            break "Invalid CDP message".into();
+        }
+    };
+    state.lock().unwrap().close(reason);
+}
+
 pub struct CdpBrowser {
     child: Child,
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws_write: SplitSink<CdpSocket, Message>,
+    reader_task: JoinHandle<()>,
+    state: Arc<StdMutex<PendingState>>,
     next_id: u64,
-    session_id: String,
-    target_id: String,
+    network_enabled: bool,
+}
+
+impl Drop for CdpBrowser {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 impl CdpBrowser {
@@ -203,12 +293,15 @@ impl CdpBrowser {
             .await
             .map_err(|e| CdpError::Transport(format!("connect {ws_url}: {e}")))?;
 
+        let (ws_write, reader) = ws.split();
+        let state = Arc::new(StdMutex::new(PendingState::default()));
         let mut browser = Self {
             child,
-            ws,
+            ws_write,
+            reader_task: tokio::spawn(read_responses(reader, Arc::clone(&state))),
+            state,
             next_id: 1,
-            session_id: String::new(),
-            target_id: String::new(),
+            network_enabled: false,
         };
 
         if let Some(origin) = opts.grant_mic_origin
@@ -225,23 +318,23 @@ impl CdpBrowser {
             warn!(%err, "Browser.grantPermissions failed (continuing with --use-fake-ui-for-media-stream)");
         }
 
-        browser.attach_page_target().await?;
+        browser.attach_page_target(opts.start_url.is_none()).await?;
         Ok(browser)
     }
 
-    async fn attach_page_target(&mut self) -> Result<(), CdpError> {
+    async fn attach_page_target(&mut self, require_blank: bool) -> Result<(), CdpError> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let target_id = loop {
             let targets = self.call_browser("Target.getTargets", json!({})).await?;
             if let Some(id) = targets["targetInfos"].as_array().and_then(|arr| {
                 arr.iter()
-                    .find(|t| t["type"].as_str() == Some("page"))
+                    .find(|t| t["type"] == "page" && (!require_blank || t["url"] == "about:blank"))
                     .and_then(|t| t["targetId"].as_str())
                     .map(ToString::to_string)
             }) {
                 break id;
             }
-            if Instant::now() >= deadline {
+            if require_blank || Instant::now() >= deadline {
                 let created = self
                     .call_browser("Target.createTarget", json!({ "url": "about:blank" }))
                     .await?;
@@ -261,13 +354,11 @@ impl CdpBrowser {
                 json!({ "targetId": target_id, "flatten": true }),
             )
             .await?;
-        let session_id = attached["sessionId"]
-            .as_str()
-            .ok_or_else(|| CdpError::Transport("Target.attachToTarget missing sessionId".into()))?
-            .to_string();
-
-        self.target_id = target_id;
-        self.session_id = session_id;
+        if !attached["sessionId"].is_string() {
+            return Err(CdpError::Transport(
+                "Target.attachToTarget missing sessionId".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -276,7 +367,7 @@ impl CdpBrowser {
     }
 
     pub async fn call_page(&mut self, method: &str, params: Value) -> Result<Value, CdpError> {
-        let sid = self.session_id.clone();
+        let sid = self.state.lock().unwrap().session_id.clone();
         self.call_raw(method, params, Some(&sid)).await
     }
 
@@ -285,6 +376,17 @@ impl CdpBrowser {
         method: &str,
         params: Value,
         session_id: Option<&str>,
+    ) -> Result<Value, CdpError> {
+        self.call_raw_with_timeout(method, params, session_id, Duration::from_secs(20))
+            .await
+    }
+
+    async fn call_raw_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
     ) -> Result<Value, CdpError> {
         let id = self.next_id;
         self.next_id += 1;
@@ -298,44 +400,93 @@ impl CdpBrowser {
             req["sessionId"] = Value::String(sid.to_string());
         }
 
-        self.ws
-            .send(Message::Text(req.to_string().into()))
-            .await
-            .map_err(|e| CdpError::Transport(format!("send {method}: {e}")))?;
-
-        let response = tokio::time::timeout(Duration::from_secs(20), async {
-            while let Some(msg) = self.ws.next().await {
-                let msg = msg.map_err(|e| CdpError::Transport(format!("recv {method}: {e}")))?;
-                match msg {
-                    Message::Text(text) => {
-                        let parsed: Value = serde_json::from_str(&text)
-                            .map_err(|e| CdpError::Transport(format!("json decode: {e}")))?;
-                        if parsed.get("id").and_then(Value::as_u64) == Some(id) {
-                            if let Some(err) = parsed.get("error") {
-                                return Err(CdpError::Protocol {
-                                    method: method.to_string(),
-                                    message: err.to_string(),
-                                });
-                            }
-                            return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
-                        }
-                    }
-                    Message::Close(_) => {
-                        return Err(CdpError::Transport(format!(
-                            "CDP closed while awaiting {method}"
-                        )));
-                    }
-                    _ => {}
-                }
+        let (response, rx) = oneshot::channel();
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(reason) = &state.closed {
+                return Err(CdpError::Transport(reason.clone()));
             }
-            Err(CdpError::Transport(format!(
-                "CDP stream ended awaiting {method}"
-            )))
+            state.pending = Some(PendingCall {
+                id,
+                method: method.to_owned(),
+                response,
+            });
+        }
+        let _guard = PendingGuard(&self.state);
+        let result = tokio::time::timeout(timeout, async {
+            self.ws_write
+                .send(Message::Text(req.to_string().into()))
+                .await
+                .map_err(|e| CdpError::Transport(format!("send {method}: {e}")))?;
+            rx.await
+                .map_err(|_| CdpError::Transport("CDP reader stopped".into()))?
         })
         .await
-        .map_err(|_| CdpError::Timeout(format!("CDP response for {method}")))??;
+        .map_err(|_| CdpError::Timeout(format!("CDP response for {method}")))?;
+        if session_id.is_some()
+            && let Err(CdpError::Protocol { message, .. }) = &result
+        {
+            let error = message.to_ascii_lowercase();
+            if error.contains("session")
+                && [
+                    "not found",
+                    "no session",
+                    "unknown",
+                    "detached",
+                    "closed",
+                    "does not exist",
+                ]
+                .iter()
+                .any(|s| error.contains(s))
+            {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .close("CDP page session lost".into());
+            }
+        }
+        result
+    }
 
-        Ok(response)
+    pub async fn set_blocked_urls(&mut self, url_patterns: &[String]) -> Result<(), CdpError> {
+        if !self.network_enabled {
+            if url_patterns.is_empty() {
+                return Ok(());
+            }
+            let version = self.call_browser("Browser.getVersion", json!({})).await?;
+            let major = version["product"]
+                .as_str()
+                .and_then(|p| p.split_once('/'))
+                .and_then(|(_, version)| version.split('.').next()?.parse::<u32>().ok());
+            if major.is_none_or(|major| major < 141) {
+                return Err(CdpError::Protocol {
+                    method: "Network.setBlockedURLs".into(),
+                    message: "Chromium 141+ is required for exact URLPattern prewarm blocking"
+                        .into(),
+                });
+            }
+            self.call_page(
+                "Network.enable",
+                json!({
+                    "maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 1
+                }),
+            )
+            .await?;
+            self.network_enabled = true;
+        }
+        let patterns = url_patterns
+            .iter()
+            .map(|p| json!({ "urlPattern": p, "block": true }))
+            .collect::<Vec<_>>();
+        self.call_page("Network.setBlockedURLs", json!({ "urlPatterns": patterns }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reload(&mut self) -> Result<(), CdpError> {
+        self.call_page("Page.reload", json!({ "ignoreCache": false }))
+            .await?;
+        Ok(())
     }
 
     pub async fn navigate(&mut self, url: &str) -> Result<(), CdpError> {
@@ -345,14 +496,26 @@ impl CdpBrowser {
     }
 
     pub async fn eval_json(&mut self, expression: &str) -> Result<Value, CdpError> {
+        self.eval_json_with_timeout(expression, Duration::from_secs(20))
+            .await
+    }
+
+    pub async fn eval_json_with_timeout(
+        &mut self,
+        expression: &str,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        let sid = self.state.lock().unwrap().session_id.clone();
         let res = self
-            .call_page(
+            .call_raw_with_timeout(
                 "Runtime.evaluate",
                 json!({
                     "expression": expression,
                     "returnByValue": true,
                     "awaitPromise": true,
                 }),
+                Some(&sid),
+                timeout,
             )
             .await?;
         if let Some(exc) = res.get("exceptionDetails") {
@@ -374,14 +537,32 @@ impl CdpBrowser {
         &mut self,
         selectors: &[String],
     ) -> Result<Option<(String, f64, f64)>, CdpError> {
+        self.find_control(selectors, None).await
+    }
+
+    pub async fn find_visible_start_control(
+        &mut self,
+        start_selectors: &[String],
+        active_selectors: &[String],
+    ) -> Result<Option<(String, f64, f64)>, CdpError> {
+        self.find_control(start_selectors, Some(active_selectors))
+            .await
+    }
+
+    async fn find_control(
+        &mut self,
+        selectors: &[String],
+        exclude: Option<&[String]>,
+    ) -> Result<Option<(String, f64, f64)>, CdpError> {
         if selectors.is_empty() {
             return Ok(None);
         }
-        let sel_json =
-            serde_json::to_string(selectors).map_err(|e| CdpError::Transport(e.to_string()))?;
+        let sel_json = json!(selectors);
+        let exclude = json!(exclude);
         let js = format!(
             r#"(() => {{
                 const sels = {sel_json};
+                const exclude = {exclude};
                 for (const sel of sels) {{
                     try {{
                         const els = document.querySelectorAll(sel);
@@ -389,7 +570,15 @@ impl CdpBrowser {
                             const r = el.getBoundingClientRect();
                             const style = window.getComputedStyle(el);
                             if (r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && !el.disabled) {{
-                                return {{ sel, x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+                                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                                if (exclude) {{
+                                    const hit = document.elementFromPoint(x, y);
+                                    if (!hit || !el.contains(hit) || hit.closest(':disabled,[aria-disabled="true"]')
+                                        || hit.closest('[aria-label*="End call" i],[aria-label*="Hang up" i]')
+                                        || exclude.some(s => hit.closest(s))
+                                        || !el.checkVisibility({{ opacityProperty: true, visibilityProperty: true }})) continue;
+                                }}
+                                return {{ sel, x, y }};
                             }}
                         }}
                     }} catch (_) {{}}
@@ -467,7 +656,7 @@ impl CdpBrowser {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.child.try_wait(), Ok(None)) && self.state.lock().unwrap().closed.is_none()
     }
 
     pub async fn wait_for_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
@@ -475,9 +664,13 @@ impl CdpBrowser {
     }
 
     pub async fn close(mut self) {
-        let _ = self.call_browser("Browser.close", json!({})).await;
-        let _ = self.ws.close(None).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+        let timeout = Duration::from_secs(3);
+        let _ = self
+            .call_raw_with_timeout("Browser.close", json!({}), None, timeout)
+            .await;
+        let _ = tokio::time::timeout(timeout, self.ws_write.close()).await;
+        self.reader_task.abort();
+        let _ = tokio::time::timeout(timeout, self.child.wait()).await;
         let _ = self.child.kill().await;
     }
 }

@@ -30,6 +30,17 @@ pub fn is_auth_redirect_url(raw: &str) -> bool {
     path.contains("/auth/login") || path == "/login" || path.starts_with("/auth/")
 }
 
+pub fn is_live_chatgpt_dot_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url
+            .host_str()
+            .is_some_and(|host| host == "chatgpt.com" || host.ends_with(".chatgpt.com"))
+        && (url.path() == "/dots" || url.path().starts_with("/dots/"))
+}
+
 pub fn is_on_dots_url(current_url: &str, target_url: &str) -> bool {
     if current_url.is_empty() || is_auth_redirect_url(current_url) {
         return false;
@@ -60,11 +71,21 @@ pub fn is_on_dots_url(current_url: &str, target_url: &str) -> bool {
 
 pub fn chatgpt_dot_spec(config: &AppConfig) -> BrowserCallSpec {
     let cfg = &config.backends.chatgpt_dot_call;
+    let live = is_live_chatgpt_dot_url(&cfg.url);
     BrowserCallSpec {
         backend_name: "chatgpt-dot-call",
         display_name: "ChatGPT Dot",
         auth_expired_message: AUTH_EXPIRED_MESSAGE,
         url: cfg.url.clone(),
+        idle_blocked_urls: if live {
+            vec![
+                "*://*/realtime/v1/voice/connections".into(),
+                "*://*/backend-api/tbo/*/voice/calls".into(),
+            ]
+        } else {
+            Vec::new()
+        },
+        require_prompt_commit: live,
         profile_dir: config.resolve_profile_dir(),
         headless: cfg.headless,
         executable_path: cfg.executable_path.clone(),
@@ -221,6 +242,27 @@ pub async fn probe_selectors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_live_chatgpt_dot_urls() {
+        for (url, expected) in [
+            ("https://chatgpt.com/dots/home", true),
+            ("https://chatgpt.com/dots/abc~def", true),
+            ("http://CHATGPT.COM/dots?x=1", true),
+            ("https://sub.ChatGPT.com/dots/", true),
+            ("http://127.0.0.1:8080/dots/home", false),
+            ("https://chatgpt.com/c/123", false),
+            ("https://chatgpt.com/dots-other", false),
+            ("https://chatgpt.com/auth/login?next=/dots/home", false),
+            ("https://auth.openai.com/log-in", false),
+            ("https://notchatgpt.com/dots/home", false),
+            ("https://chatgpt.com.example.com/dots", false),
+            ("ftp://chatgpt.com/dots", false),
+            ("invalid", false),
+        ] {
+            assert_eq!(is_live_chatgpt_dot_url(url), expected, "{url}");
+        }
+    }
 
     #[test]
     fn recognizes_auth_redirects_and_dots_urls() {
