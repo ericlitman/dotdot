@@ -312,3 +312,94 @@ pub async fn check(cfg: &T3Config) -> Result<String> {
     })
     .await?
 }
+
+pub(super) fn ready(cfg: &T3Config) -> Result<()> {
+    read_grant(cfg).map(|_| ())
+}
+
+fn receipt<'a>(result: &'a Value, project: &str) -> Result<&'a str> {
+    let id = result["threadId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .context("No T3 thread ID")?;
+    ensure!(result["projectId"] == project, "Unexpected T3 project");
+    ensure!(
+        result["runId"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+            && matches!(
+                result["status"].as_str(),
+                Some("preparing" | "queued" | "starting" | "running" | "waiting" | "completed")
+            ),
+        "Check thread {id} in T3. No active run was confirmed"
+    );
+    Ok(id)
+}
+
+/// The last cancellation check belongs after connection setup and before tools/call.
+pub(super) async fn launch(
+    cfg: &T3Config,
+    task: &str,
+    request_id: uuid::Uuid,
+    dispatch: impl FnOnce() -> bool,
+) -> Result<()> {
+    let message = task.trim();
+    ensure!(!message.is_empty(), "No task to send");
+    let title: String = message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(80)
+        .collect();
+    let args = json!({
+        "projectId":cfg.project_id, "title":title, "message":message,
+        "runtimeMode":"approval-required", "clientRequestId":request_id.to_string()
+    });
+    let grant = read_grant(cfg)?;
+    let client = timeout(TIMEOUT, connect(&grant))
+        .await
+        .context("T3 connection timed out")??;
+    ensure!(dispatch(), "Voice call cancelled");
+    let result = timeout(TIMEOUT, call(&client, "t3_thread_launch", args))
+        .await
+        .context("T3 reply timed out. Check T3 before repeating")?
+        .context("Check T3 before repeating")?;
+    let id = receipt(&result, &cfg.project_id)?;
+    tracing::info!(thread_id = id, "T3 accepted voice task");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn acceptance_requires_matching_project_and_live_run() {
+        let mut result = json!({"threadId":"t","projectId":"p","runId":"r","status":null});
+        assert!(receipt(&result, "p").is_err());
+        for status in [
+            "failed",
+            "interrupted",
+            "rolled_back",
+            "cancelled",
+            "unknown",
+        ] {
+            result["status"] = json!(status);
+            assert!(receipt(&result, "p").is_err());
+        }
+        for status in [
+            "preparing",
+            "queued",
+            "starting",
+            "running",
+            "waiting",
+            "completed",
+        ] {
+            result["status"] = json!(status);
+            assert_eq!(receipt(&result, "p").unwrap(), "t");
+            assert!(receipt(&result, "other").is_err());
+        }
+        result["runId"] = Value::Null;
+        assert!(receipt(&result, "p").is_err());
+    }
+}
